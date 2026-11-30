@@ -580,6 +580,8 @@ int encode2base64andwrite2socket(const char *str)
 ** send one line messages, each one is an inline attachment
 ** return 0 if mail is sent, -1 otherwise
 */
+static int send_oneline_part(Attachment *a,const char *boundary);
+
 int process_oneline_messages(const char *boundary)
 {
     Attachment
@@ -598,6 +600,17 @@ int process_oneline_messages(const char *boundary)
     for (l = oneline_attachment_list; l; l = l->next)
     {
         a = (Attachment *) l->data;
+        (void) send_oneline_part(a,boundary);
+    }
+    return(0);
+}
+
+/*
+** one -M part (the former loop body of process_oneline_messages)
+*/
+static int send_oneline_part(Attachment *a,const char *boundary)
+{
+    {
         (void) snprintf(buf, bufsz, "\r\n--%s\r\n",boundary);
         write_to_socket(buf);
 
@@ -1195,6 +1208,457 @@ static void print_end_boundary(const char *boundary)
     /* process_attachments(boundary) already printed the end bounday */
 }
 
+/*
+** -alt-text, HTML mail with a plain text alternative
+**
+** Structure (parts that do not exist are left out):
+**
+**   multipart/mixed                    only if there are other parts
+**     +- multipart/alternative
+**     |    +- text/plain               -alt-text file or "auto"
+**     |    +- multipart/related        only with inline parts with
+**     |         +- text/html           Content-ID or -embed-image
+**     |         +- image (Content-ID) ...
+**     +- other -attach / -M parts (PDF etc.)
+**
+** The HTML part is (in this order) the -msg-body file, the first -attach
+** with MIME type text/html, disposition inline and no Content-ID, the first
+** -M with MIME type text/html, or the HTML generated for -embed-image.
+*/
+
+#define ALT_MAX_FILE (16 * 1024 * 1024)
+
+typedef struct
+{
+    Attachment
+        *html_attach,       /* -attach text/html inline */
+        *html_oneline,      /* -M with text/html */
+        *html_body;         /* -msg-body */
+    int
+        html_embed;         /* HTML generated for -embed-image */
+} AltParts;
+
+static int is_html(const char *mime_type)
+{
+    return(mime_type && mutilsStrncasecmp((char *) mime_type,"text/html",9) == 0);
+}
+
+/* find the HTML part; returns 0 if found, -1 otherwise */
+static int alt_find_html(AltParts *ap)
+{
+    Sll
+        *l;
+    Attachment
+        *a;
+
+    memset(ap,0,sizeof(AltParts));
+    l = get_msg_body_attachment_list();
+    if (l && l->data)
+    {
+        a = (Attachment *) l->data;
+        if (is_html(a->mime_type) ||
+            (a->mime_type == NULL && is_html(g_mime_type)))
+        {
+            ap->html_body = a;
+            return(0);
+        }
+        errorMsg("-alt-text: the -msg-body file must be HTML (-mime-type text/html)");
+        return(-1);
+    }
+    for (l = get_attachment_list(); l; l = l->next)
+    {
+        a = (Attachment *) l->data;
+        if (a && is_html(a->mime_type) && a->content_id == NULL &&
+            a->content_disposition &&
+            mutilsStrncasecmp(a->content_disposition,"inline",6) == 0)
+        {
+            ap->html_attach = a;
+            return(0);
+        }
+    }
+    for (l = get_oneline_attachment_list(); l; l = l->next)
+    {
+        a = (Attachment *) l->data;
+        if (a && is_html(a->mime_type))
+        {
+            ap->html_oneline = a;
+            return(0);
+        }
+    }
+    if (get_embed_image_attachment_list())
+    {
+        ap->html_embed = 1;
+        return(0);
+    }
+    errorMsg("-alt-text: no HTML part found. Use -msg-body with -mime-type "
+             "text/html, or -disposition inline -mime-type text/html -attach "
+             "file.html, or -M with -mime-type text/html");
+    return(-1);
+}
+
+/* called by main() after the options are parsed */
+int alt_text_check(void)
+{
+    AltParts
+        ap;
+    if (*g_alt_text == '\0')
+        return(0);
+    return(alt_find_html(&ap));
+}
+
+/* charset of a part, NULL if none */
+static const char *part_charset(Attachment *a)
+{
+    if (a && a->charset && *a->charset &&
+        mutilsStrncasecmp(a->charset,"none",4) != 0)
+        return(a->charset);
+    return(NULL);
+}
+
+/* the plain text and its charset (malloc'ed text) */
+static char *alt_get_text(AltParts *ap,const char **charset)
+{
+    char
+        *html = NULL,
+        *text;
+    const char
+        *cs = NULL;
+
+    if (strcmp(g_alt_text,"auto") != 0)
+    {
+        *charset = *g_alt_text_charset ? g_alt_text_charset : MS_DEFAULT_CHARSET;
+        return(read_text_file(g_alt_text,ALT_MAX_FILE));
+    }
+
+    /* auto: from the HTML, in the charset of the HTML part */
+    if (ap->html_body)
+    {
+        html = read_text_file(ap->html_body->file_path,ALT_MAX_FILE);
+        cs = part_charset(ap->html_body);
+    }
+    else if (ap->html_attach)
+    {
+        html = read_text_file(ap->html_attach->file_path,ALT_MAX_FILE);
+        cs = part_charset(ap->html_attach);
+    }
+    else if (ap->html_oneline)
+    {
+        html = ms_strdup0(ap->html_oneline->oneline_msg);
+        cs = part_charset(ap->html_oneline);
+    }
+    else
+    {
+        html = ms_strdup0("");
+    }
+    if (html == NULL)
+        return(NULL);
+    if (cs == NULL)
+        cs = *g_alt_text_charset ? g_alt_text_charset : MS_DEFAULT_CHARSET;
+    text = html_to_text(html,cs);
+    free(html);
+    if (text == NULL)
+    {
+        errorMsg("Out of memory converting HTML to text");
+        return(NULL);
+    }
+    if (ap->html_embed && (*text == '\0' || *text == '\n'))
+    {
+        free(text);
+        text = ms_strdup0("(This mail contains images.)\n");
+    }
+    *charset = cs;
+    return(text);
+}
+
+/* write a text part, base64 encoded (8 bit safe) */
+static int alt_write_text_part(const char *boundary,const char *mime_type,
+                               const char *charset,const char *text)
+{
+    (void) snprintf(buf,bufsz,"\r\n--%s\r\n",boundary);
+    write_to_socket(buf);
+    if (charset)
+        (void) snprintf(buf,bufsz,"Content-Type: %s; charset=%s\r\n",
+                        mime_type,charset);
+    else
+        (void) snprintf(buf,bufsz,"Content-Type: %s\r\n",mime_type);
+    write_to_socket(buf);
+    write_to_socket("Content-Disposition: inline\r\n");
+    write_to_socket("Content-Transfer-Encoding: base64\r\n\r\n");
+    return(encode2base64andwrite2socket(text));
+}
+
+/* the HTML generated for -embed-image, assigns the Content-IDs */
+static int alt_write_embed_html(const char *boundary)
+{
+    Sll
+        *il;
+    Attachment
+        *a;
+    char
+        cid[17],
+        tbuf[24];
+    int
+        ic = 1;
+
+    (void) snprintf(buf,bufsz,
+            "\r\n--%s\r\nContent-Type: text/html; charset=us-ascii\r\n\r\n",boundary);
+    write_to_socket(buf);
+    for (il = get_embed_image_attachment_list(); il; il = il->next)
+    {
+        a = (Attachment *) il->data;
+        if (a == NULL)
+            continue;
+        mutilsGenerateMIMEBoundary(cid,sizeof(cid));
+        (void) snprintf(tbuf,sizeof(tbuf)-1,"ii%d_%s",ic,cid);
+        a->content_id = xStrdup(tbuf);
+        (void) snprintf(buf,bufsz,"<img src=\"cid:%s\" alt=\"inline image %d\"><br>\r\n",
+                        tbuf,ic);
+        write_to_socket(buf);
+        ic++;
+    }
+    return(0);
+}
+
+/* the HTML part itself */
+static int alt_write_html(AltParts *ap,const char *boundary)
+{
+    int
+        rc = 0;
+    if (ap->html_attach)
+    {
+        /* no file name for the mail text, some mail programs would show it
+           as an additional attachment */
+        if (ap->html_attach->attachment_name)
+        {
+            free(ap->html_attach->attachment_name);
+            ap->html_attach->attachment_name = NULL;
+        }
+        rc = send_attachment(ap->html_attach,boundary);
+        ap->html_attach->alt_used = 1;
+    }
+    else if (ap->html_oneline)
+    {
+        rc = send_oneline_part(ap->html_oneline,boundary);
+        ap->html_oneline->alt_used = 1;
+    }
+    else if (ap->html_body)
+    {
+        char
+            *html = read_text_file(ap->html_body->file_path,ALT_MAX_FILE);
+        if (html == NULL)
+            return(-1);
+        rc = alt_write_text_part(boundary,"text/html",
+                                 part_charset(ap->html_body),html);
+        free(html);
+    }
+    else if (ap->html_embed)
+    {
+        rc = alt_write_embed_html(boundary);
+    }
+    return(rc);
+}
+
+/* inline parts that belong to the HTML: -attach with Content-ID, -embed-image */
+static int alt_has_related(void)
+{
+    Sll
+        *l;
+    Attachment
+        *a;
+    if (get_embed_image_attachment_list())
+        return(1);
+    for (l = get_attachment_list(); l; l = l->next)
+    {
+        a = (Attachment *) l->data;
+        if (a && a->content_id && !a->alt_used)
+            return(1);
+    }
+    return(0);
+}
+
+static int alt_write_related_parts(const char *boundary)
+{
+    Sll
+        *l;
+    Attachment
+        *a;
+    int
+        rc;
+    for (l = get_attachment_list(); l; l = l->next)
+    {
+        a = (Attachment *) l->data;
+        if (a && a->content_id && !a->alt_used)
+        {
+            rc = send_attachment(a,boundary);
+            RETURN_IF_NOT_ZERO(rc);
+            a->alt_used = 1;
+        }
+    }
+    for (l = get_embed_image_attachment_list(); l; l = l->next)
+    {
+        a = (Attachment *) l->data;
+        if (a)
+        {
+            rc = send_attachment(a,boundary);
+            RETURN_IF_NOT_ZERO(rc);
+        }
+    }
+    return(0);
+}
+
+/* other parts (PDFs etc.) go into multipart/mixed */
+static int alt_has_other(AltParts *ap)
+{
+    Sll
+        *l;
+    Attachment
+        *a;
+    for (l = get_attachment_list(); l; l = l->next)
+    {
+        a = (Attachment *) l->data;
+        if (a && a != ap->html_attach && a->content_id == NULL)
+            return(1);
+    }
+    for (l = get_oneline_attachment_list(); l; l = l->next)
+    {
+        a = (Attachment *) l->data;
+        if (a && a != ap->html_oneline)
+            return(1);
+    }
+    return(0);
+}
+
+static int send_mime_alternative(const char *boundary)
+{
+    AltParts
+        ap;
+    char
+        alt_b[17],
+        rel_b[17],
+        *text;
+    const char
+        *text_cs = NULL,
+        *b;
+    int
+        mixed,
+        related,
+        rc;
+    Sll
+        *l;
+    Attachment
+        *a;
+
+    rc = alt_find_html(&ap);
+    RETURN_IF_NOT_ZERO(rc);
+
+    text = alt_get_text(&ap,&text_cs);
+    if (text == NULL)
+        return(-1);
+
+    mixed = alt_has_other(&ap);
+    related = alt_has_related();
+    showVerbose("-alt-text: text/plain from %s (charset %s), HTML: %s%s%s\n",
+                strcmp(g_alt_text,"auto") == 0 ? "the HTML (auto)" : g_alt_text,
+                text_cs ? text_cs : "none",
+                ap.html_attach ? ap.html_attach->file_path :
+                ap.html_body ? ap.html_body->file_path :
+                ap.html_oneline ? "-M" : "-embed-image",
+                related ? ", with multipart/related" : "",
+                mixed ? ", inside multipart/mixed" : "");
+    if (*g_content_type != '\0')
+    {
+        showVerbose("-content-type %s is ignored with -alt-text, the structure "
+                    "is built automatically\n",g_content_type);
+    }
+
+    write_to_socket("MIME-Version: 1.0\r\n");
+    memset(alt_b,0,sizeof(alt_b));
+    memset(rel_b,0,sizeof(rel_b));
+    mutilsGenerateMIMEBoundary(alt_b,sizeof(alt_b));
+    mutilsGenerateMIMEBoundary(rel_b,sizeof(rel_b));
+
+    if (mixed)
+    {
+        (void) snprintf(buf,bufsz,
+                "Content-Type: multipart/mixed; boundary=\"%s\"\r\n\r\n"
+                "This is a multi-part message in MIME format.\r\n",boundary);
+        write_to_socket(buf);
+        (void) snprintf(buf,bufsz,
+                "\r\n--%s\r\nContent-Type: multipart/alternative; boundary=\"%s\"\r\n",
+                boundary,alt_b);
+        write_to_socket(buf);
+    }
+    else
+    {
+        (void) snprintf(buf,bufsz,
+                "Content-Type: multipart/alternative; boundary=\"%s\"\r\n\r\n"
+                "This is a multi-part message in MIME format.\r\n",alt_b);
+        write_to_socket(buf);
+    }
+
+    /* 1. plain text */
+    rc = alt_write_text_part(alt_b,"text/plain",text_cs,text);
+    free(text);
+    RETURN_IF_NOT_ZERO(rc);
+
+    /* 2. HTML, with the inline images if needed */
+    if (related)
+    {
+        (void) snprintf(buf,bufsz,
+                "\r\n--%s\r\nContent-Type: multipart/related; boundary=\"%s\"\r\n",
+                alt_b,rel_b);
+        write_to_socket(buf);
+        b = rel_b;
+    }
+    else
+    {
+        b = alt_b;
+    }
+    rc = alt_write_html(&ap,b);
+    RETURN_IF_NOT_ZERO(rc);
+    if (related)
+    {
+        rc = alt_write_related_parts(rel_b);
+        RETURN_IF_NOT_ZERO(rc);
+        (void) snprintf(buf,bufsz,"\r\n--%s--\r\n",rel_b);
+        write_to_socket(buf);
+    }
+    (void) snprintf(buf,bufsz,"\r\n--%s--\r\n",alt_b);
+    write_to_socket(buf);
+
+    /* 3. the other parts */
+    if (mixed)
+    {
+        for (l = get_oneline_attachment_list(); l; l = l->next)
+        {
+            a = (Attachment *) l->data;
+            if (a && !a->alt_used)
+            {
+                rc = send_oneline_part(a,boundary);
+                RETURN_IF_NOT_ZERO(rc);
+            }
+        }
+        for (l = get_attachment_list(); l; l = l->next)
+        {
+            a = (Attachment *) l->data;
+            if (a && !a->alt_used)
+            {
+                rc = send_attachment(a,boundary);
+                if (rc != 0)
+                {
+                    errorMsg("%s (%d) - failed to send attachment %s\n",
+                             MFL,a->file_path);
+                    return(-1);
+                }
+                a->alt_used = 1;
+            }
+        }
+        (void) snprintf(buf,bufsz,"\r\n--%s--\r\n",boundary);
+        write_to_socket(buf);
+    }
+    return(0);
+}
+
 /* SMTP: mail */
 static int smtpMail(int sfd,char *to,char *cc,char *bcc,char *from,char *rrr,char *rt,
                     char *subject,char *attach_file,char *msg_body_file,
@@ -1424,6 +1888,14 @@ static int smtpMail(int sfd,char *to,char *cc,char *bcc,char *from,char *rrr,cha
         srand(time(NULL));
         memset(boundary,0,sizeof(boundary));
         mutilsGenerateMIMEBoundary(boundary,sizeof(boundary));
+
+        /* HTML with plain text alternative */
+        if (*g_alt_text != '\0')
+        {
+            rc = send_mime_alternative(boundary);
+            RETURN_IF_NOT_ZERO(rc);
+            goto done;
+        }
 
         /* if msg body file is specified, include and return */
         if (msg_body_file)

@@ -126,6 +126,14 @@ static void usage(void)
 "  -content-type type    - Content type. Default: multipart/mixed",
 "  -msg-body path        - Path of the file to include as body of mail",
 "  -embed-image image    - Path of image to embed in HTML",
+/* new option -alt-text */
+"  -alt-text file|auto   - add a plain text version of the HTML part",
+"                          (multipart/alternative). \"auto\" creates it from",
+"                          the HTML. The HTML part is -msg-body, the first",
+"                          inline text/html -attach or -M with text/html.",
+"                          Inline parts with -content-id are kept with the",
+"                          HTML (multipart/related). The charset of a text",
+"                          file is the -cs value before -alt-text",
 "  -H    \"header\"        - Add custom Header",
 "  -name \"Full Name\"     - add name in the From header",
 "  -v                    - verbose mode",
@@ -600,6 +608,8 @@ int main(int argc,char **argv)
     memset(g_content_transfer_encoding, 0, sizeof(g_content_transfer_encoding));
     memset(g_mime_type, 0, sizeof(g_mime_type));
     memset(g_content_id, 0, sizeof(g_content_id));
+    memset(g_alt_text, 0, sizeof(g_alt_text));
+    memset(g_alt_text_charset, 0, sizeof(g_alt_text_charset));
 
     /* (void) strcpy(g_content_transfer_encoding,"base64"); */ /* no default */
     (void) strcpy(g_content_disposition,"attachment");
@@ -654,6 +664,36 @@ int main(int argc,char **argv)
                         }
                         attach_file=argv[i];
                         add_attachment_to_list(attach_file);
+                    }
+                }
+                else if (strcmp("alt-text",option+1) == 0)
+                {
+                    if (*option == '-')
+                    {
+                        i++;
+                        if (i == argc)
+                        {
+                            errorMsg("Missing file or \"auto\" with -alt-text");
+                            rc = 1;
+                            goto ExitProcessing;
+                        }
+                        mutilsSafeStrcpy(g_alt_text,argv[i],sizeof(g_alt_text)-1);
+                        /* the charset of the text file: -cs given so far */
+                        mutilsSafeStrcpy(g_alt_text_charset,g_charset,
+                                         sizeof(g_alt_text_charset)-1);
+                        if (strcmp(g_alt_text,"auto") != 0)
+                        {
+                            FILE
+                                *afp = fopen(g_alt_text,"rb");
+                            if (afp == NULL)
+                            {
+                                errorMsg("Could not open -alt-text file: %s",
+                                         g_alt_text);
+                                rc = 1;
+                                goto ExitProcessing;
+                            }
+                            (void) fclose(afp);
+                        }
                     }
                 }
                 else if (strncmp("aname",option+1,5) == 0)
@@ -1808,6 +1848,13 @@ int main(int argc,char **argv)
     }
 
     /* reject CR/LF (header/command injection) */
+    /* -alt-text needs an HTML part, check before connecting */
+    if (alt_text_check() != 0)
+    {
+        rc = 1;
+        goto ExitProcessing;
+    }
+
     if (check_all_for_crlf(from,save_to,save_cc,save_bcc,sub,smtp_server,
                            helo_domain,rt,rrr,return_path_addr) != 0)
     {

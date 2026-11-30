@@ -190,6 +190,9 @@ EXTERN char g_attach_sep[4];
 EXTERN char g_attach_name[64];
 EXTERN char g_content_disposition[32];
 EXTERN char g_content_id[64];
+/* -alt-text: plain text alternative (file or "auto") and its charset */
+EXTERN char g_alt_text[MUTILS_PATH_MAX];
+EXTERN char g_alt_text_charset[33];
 EXTERN char g_mime_type[64];
 EXTERN int g_force;
 
@@ -256,6 +259,9 @@ typedef struct _Attachment
 
     char
         mime_tmpfile[MUTILS_PATH_MAX];
+
+    int
+        alt_used;   /* already sent inside multipart/alternative */
 }Attachment;
 
 /* the mail sturct */
@@ -288,6 +294,10 @@ typedef struct _Mailsendrc
 
 /* function prototypes */
 char        *xStrdup(const char *string);
+char        *html_to_text(const char *html,const char *charset);
+char        *read_text_file(const char *path,size_t max_size);
+char        *ms_strdup0(const char *s);
+int         alt_text_check(void); /* new: HTML part for -alt-text found? */
 int         addAddressToList(char *a,char *label);
 TheMail     *initTheMail(void);
 Address     *newAddress(void);

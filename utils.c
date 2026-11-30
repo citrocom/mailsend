@@ -1475,3 +1475,589 @@ void set_exit_code_reason(int code,const char *reason)
                         reason ? reason : "");
     }
 }
+
+/*
+** strdup that also copies "" (xStrdup returns NULL for "")
+*/
+char *ms_strdup0(const char *s)
+{
+    size_t
+        n = s ? strlen(s) : 0;
+    char
+        *d = (char *) malloc(n + 1);
+    if (d == NULL)
+        return(NULL);
+    if (n)
+        memcpy(d,s,n);
+    d[n] = '\0';
+    return(d);
+}
+
+/*
+** HTML -> plain text for "-alt-text auto"
+**
+** A simple converter, good enough for typical HTML mail templates:
+**   - <script>, <style>, <head>, <title> and comments are removed
+**   - block elements (p, div, br, tr, li, h1-h6, table, ...) become line breaks,
+**     li gets "- ", td/th a space, hr a line of dashes
+**   - <a href="url">text</a> becomes "text (url)" if the url is not the text
+**   - <img alt="x"> becomes "[x]" (images without alt text are dropped)
+**   - entities (&auml; &#228; &#xE4; &nbsp; ...) are decoded and written in
+**     the charset of the HTML part: UTF-8 or a single byte charset
+**     (ISO-8859-1/-15, Windows-1252); characters that do not exist there
+**     are replaced by an ASCII equivalent or "?"
+**   - white space is collapsed, at most one empty line in a row
+**
+** in:      HTML text (NUL terminated)
+** charset: charset of the HTML (and of the result), NULL = UTF-8
+** returns: malloc'ed text, NULL on memory error
+*/
+typedef struct
+{
+    char   *s;
+    size_t  len;
+    size_t  size;
+} H2TBuf;
+
+static int h2t_putc(H2TBuf *b,char c)
+{
+    if (b->len + 2 > b->size)
+    {
+        size_t
+            nsize = b->size ? b->size * 2 : 4096;
+        char
+            *n = (char *) realloc(b->s,nsize);
+        if (n == NULL)
+            return(-1);
+        b->s = n;
+        b->size = nsize;
+    }
+    b->s[b->len++] = c;
+    b->s[b->len] = '\0';
+    return(0);
+}
+
+static int h2t_puts(H2TBuf *b,const char *s)
+{
+    while (*s)
+    {
+        if (h2t_putc(b,*s++) != 0)
+            return(-1);
+    }
+    return(0);
+}
+
+/* last character written, '\n' at the start */
+static char h2t_last(H2TBuf *b)
+{
+    return(b->len ? b->s[b->len - 1] : '\n');
+}
+
+/* line break, but never more than one empty line */
+static void h2t_newline(H2TBuf *b,int blank_line)
+{
+    /* remove trailing spaces of the current line */
+    while (b->len && b->s[b->len - 1] == ' ')
+        b->s[--b->len] = '\0';
+    if (b->len == 0)
+        return;
+    if (h2t_last(b) != '\n')
+        (void) h2t_putc(b,'\n');
+    if (blank_line && !(b->len >= 2 && b->s[b->len - 2] == '\n'))
+        (void) h2t_putc(b,'\n');
+}
+
+/* write one Unicode code point in the target charset */
+static void h2t_put_cp(H2TBuf *b,unsigned long cp,int utf8,int cp1252,int latin9)
+{
+    const char
+        *ascii = NULL;
+
+    if (cp == 0xA0)             /* &nbsp; */
+        cp = ' ';
+    if (cp == 0xAD)             /* soft hyphen */
+        return;
+    if (utf8)
+    {
+        if (cp < 0x80)
+            (void) h2t_putc(b,(char) cp);
+        else if (cp < 0x800)
+        {
+            (void) h2t_putc(b,(char) (0xC0 | (cp >> 6)));
+            (void) h2t_putc(b,(char) (0x80 | (cp & 0x3F)));
+        }
+        else if (cp < 0x10000)
+        {
+            (void) h2t_putc(b,(char) (0xE0 | (cp >> 12)));
+            (void) h2t_putc(b,(char) (0x80 | ((cp >> 6) & 0x3F)));
+            (void) h2t_putc(b,(char) (0x80 | (cp & 0x3F)));
+        }
+        else if (cp < 0x110000)
+        {
+            (void) h2t_putc(b,(char) (0xF0 | (cp >> 18)));
+            (void) h2t_putc(b,(char) (0x80 | ((cp >> 12) & 0x3F)));
+            (void) h2t_putc(b,(char) (0x80 | ((cp >> 6) & 0x3F)));
+            (void) h2t_putc(b,(char) (0x80 | (cp & 0x3F)));
+        }
+        return;
+    }
+    /* single byte charsets */
+    if (cp == 0x20AC)
+    {
+        if (cp1252)
+        {
+            (void) h2t_putc(b,(char) 0x80);
+            return;
+        }
+        if (latin9)
+        {
+            (void) h2t_putc(b,(char) 0xA4);
+            return;
+        }
+        ascii = "EUR";
+    }
+    else if (cp < 0x100)
+    {
+        (void) h2t_putc(b,(char) cp);
+        return;
+    }
+    else
+    {
+        switch (cp)
+        {
+            case 0x2013: case 0x2014: case 0x2212: ascii = "-";   break;
+            case 0x2018: case 0x2019: case 0x201A: ascii = "'";   break;
+            case 0x201C: case 0x201D: case 0x201E: ascii = "\"";  break;
+            case 0x2022: ascii = "*";   break;
+            case 0x2026: ascii = "..."; break;
+            case 0x2122: ascii = "(TM)";break;
+            default:     ascii = "?";   break;
+        }
+    }
+    (void) h2t_puts(b,ascii);
+}
+
+static const struct
+{
+    const char    *name;
+    unsigned long  cp;
+} h2t_entities[] =
+{
+    {"nbsp",0xA0},  {"amp",'&'},     {"lt",'<'},      {"gt",'>'},
+    {"quot",'"'},   {"apos",'\''},   {"auml",0xE4},   {"ouml",0xF6},
+    {"uuml",0xFC},  {"Auml",0xC4},   {"Ouml",0xD6},   {"Uuml",0xDC},
+    {"szlig",0xDF}, {"euro",0x20AC}, {"copy",0xA9},   {"reg",0xAE},
+    {"trade",0x2122},{"ndash",0x2013},{"mdash",0x2014},{"hellip",0x2026},
+    {"laquo",0xAB}, {"raquo",0xBB},  {"bdquo",0x201E},{"ldquo",0x201C},
+    {"rdquo",0x201D},{"lsquo",0x2018},{"rsquo",0x2019},{"sbquo",0x201A},
+    {"eacute",0xE9},{"egrave",0xE8}, {"ecirc",0xEA},  {"aacute",0xE1},
+    {"agrave",0xE0},{"acirc",0xE2},  {"ccedil",0xE7}, {"oacute",0xF3},
+    {"ograve",0xF2},{"ocirc",0xF4},  {"uacute",0xFA}, {"ugrave",0xF9},
+    {"iacute",0xED},{"ntilde",0xF1}, {"Eacute",0xC9}, {"deg",0xB0},
+    {"middot",0xB7},{"bull",0x2022}, {"shy",0xAD},    {"times",0xD7},
+    {"sect",0xA7},  {"para",0xB6},   {"micro",0xB5},  {"plusmn",0xB1},
+    {"frac12",0xBD},{"sup2",0xB2},   {"sup3",0xB3},   {"minus",0x2212},
+    {NULL,0}
+};
+
+/* decode the entity at *p ('&'); returns its length, 0 if not an entity */
+static size_t h2t_entity(const char *p,unsigned long *cp)
+{
+    size_t
+        n;
+    int
+        i;
+    char
+        name[12];
+
+    if (p[1] == '#')
+    {
+        char
+            *end;
+        unsigned long
+            v;
+        if (p[2] == 'x' || p[2] == 'X')
+            v = strtoul(p + 3,&end,16);
+        else
+            v = strtoul(p + 2,&end,10);
+        if (end == p + 2 || end == p + 3 || v == 0 || v > 0x10FFFF)
+            return(0);
+        *cp = v;
+        return((size_t) (end - p) + (*end == ';' ? 1 : 0));
+    }
+    for (n = 0; n < sizeof(name) - 1 && isalnum((unsigned char) p[1 + n]); n++)
+        name[n] = p[1 + n];
+    name[n] = '\0';
+    if (n == 0 || p[1 + n] != ';')
+        return(0);
+    for (i = 0; h2t_entities[i].name; i++)
+    {
+        if (strcmp(h2t_entities[i].name,name) == 0)
+        {
+            *cp = h2t_entities[i].cp;
+            return(n + 2);
+        }
+    }
+    return(0);
+}
+
+/* value of attribute attr in the tag text (between '<' and '>'), malloc'ed */
+static char *h2t_attr(const char *tag,size_t taglen,const char *attr)
+{
+    size_t
+        alen = strlen(attr),
+        i;
+    for (i = 0; i + alen < taglen; i++)
+    {
+        if ((i == 0 || isspace((unsigned char) tag[i - 1])) &&
+            mutilsStrncasecmp((char *) tag + i,(char *) attr,alen) == 0)
+        {
+            size_t
+                j = i + alen,
+                start,
+                end;
+            char
+                q = 0,
+                *v;
+            while (j < taglen && isspace((unsigned char) tag[j]))
+                j++;
+            if (j >= taglen || tag[j] != '=')
+                continue;
+            j++;
+            while (j < taglen && isspace((unsigned char) tag[j]))
+                j++;
+            if (j < taglen && (tag[j] == '"' || tag[j] == '\''))
+                q = tag[j++];
+            start = j;
+            while (j < taglen && (q ? tag[j] != q :
+                   !isspace((unsigned char) tag[j]) && tag[j] != '>'))
+                j++;
+            end = j;
+            v = (char *) malloc(end - start + 1);
+            if (v == NULL)
+                return(NULL);
+            memcpy(v,tag + start,end - start);
+            v[end - start] = '\0';
+            return(v);
+        }
+    }
+    return(NULL);
+}
+
+/* write text with entities decoded and white space collapsed */
+static void h2t_text(H2TBuf *b,const char *s,size_t len,int utf8,int cp1252,
+                     int latin9,int pre)
+{
+    size_t
+        i = 0,
+        n;
+    unsigned long
+        cp;
+    while (i < len)
+    {
+        char
+            c = s[i];
+        if (c == '&' && (n = h2t_entity(s + i,&cp)) > 0)
+        {
+            h2t_put_cp(b,cp,utf8,cp1252,latin9);
+            i += n;
+            continue;
+        }
+        if (!pre && (c == ' ' || c == '\t' || c == '\r' || c == '\n'))
+        {
+            if (h2t_last(b) != ' ' && h2t_last(b) != '\n')
+                (void) h2t_putc(b,' ');
+            i++;
+            continue;
+        }
+        if (pre && c == '\r')
+        {
+            i++;
+            continue;
+        }
+        (void) h2t_putc(b,c);
+        i++;
+    }
+}
+
+static int h2t_is(const char *name,const char *list)
+{
+    /* list: " p div br " */
+    char
+        tmp[16];
+    if (strlen(name) > sizeof(tmp) - 3)
+        return(0);
+    (void) snprintf(tmp,sizeof(tmp)," %s ",name);
+    return(strstr(list,tmp) != NULL);
+}
+
+char *html_to_text(const char *html,const char *charset)
+{
+    H2TBuf
+        b = {NULL,0,0};
+    const char
+        *p = html,
+        *t;
+    int
+        utf8 = 1,
+        cp1252 = 0,
+        latin9 = 0,
+        pre = 0;
+    char
+        *href = NULL;
+    size_t
+        a_start = 0;
+
+    if (charset && *charset && mutilsStrcasecmp((char *) charset,"none") != 0)
+    {
+        utf8 = (mutilsStrncasecmp((char *) charset,"utf-8",5) == 0 ||
+                mutilsStrncasecmp((char *) charset,"utf8",4) == 0);
+        cp1252 = (strstr(charset,"1252") != NULL);
+        latin9 = (strstr(charset,"8859-15") != NULL);
+    }
+    /* skip a UTF-8 byte order mark */
+    if ((unsigned char) p[0] == 0xEF && (unsigned char) p[1] == 0xBB &&
+        (unsigned char) p[2] == 0xBF)
+        p += 3;
+
+    while (*p)
+    {
+        char
+            name[16];
+        size_t
+            nl = 0,
+            taglen;
+        int
+            closing = 0;
+
+        if (*p != '<')
+        {
+            t = strchr(p,'<');
+            if (t == NULL)
+                t = p + strlen(p);
+            h2t_text(&b,p,(size_t) (t - p),utf8,cp1252,latin9,pre);
+            p = t;
+            continue;
+        }
+        /* comment */
+        if (strncmp(p,"<!--",4) == 0)
+        {
+            t = strstr(p + 4,"-->");
+            p = t ? t + 3 : p + strlen(p);
+            continue;
+        }
+        /* find the end of the tag, quotes may contain '>' */
+        {
+            char
+                q = 0;
+            for (t = p + 1; *t; t++)
+            {
+                if (q)
+                {
+                    if (*t == q)
+                        q = 0;
+                }
+                else if (*t == '"' || *t == '\'')
+                    q = *t;
+                else if (*t == '>')
+                    break;
+            }
+        }
+        taglen = (size_t) (t - (p + 1));
+        if (p[1] == '/')
+            closing = 1;
+        {
+            const char
+                *n = p + 1 + closing;
+            while (nl < sizeof(name) - 1 && isalnum((unsigned char) n[nl]))
+            {
+                name[nl] = (char) tolower((unsigned char) n[nl]);
+                nl++;
+            }
+            name[nl] = '\0';
+        }
+
+        if (!closing && h2t_is(name," script style head title "))
+        {
+            /* skip up to the closing tag */
+            char
+                endtag[24];
+            const char
+                *e = *t ? t + 1 : t;
+            (void) snprintf(endtag,sizeof(endtag),"</%s",name);
+            while (*e && mutilsStrncasecmp((char *) e,endtag,strlen(endtag)) != 0)
+                e++;
+            if (*e)
+            {
+                const char
+                    *gt = strchr(e,'>');
+                e = gt ? gt + 1 : e + strlen(e);
+            }
+            p = e;
+            continue;
+        }
+
+        if (strcmp(name,"br") == 0)
+            h2t_newline(&b,0);
+        else if (h2t_is(name," p div table blockquote h1 h2 h3 h4 h5 h6 ul ol pre "))
+            h2t_newline(&b,1);
+        else if (h2t_is(name," tr dt dd address section article header footer center "))
+            h2t_newline(&b,0);
+        else if (strcmp(name,"li") == 0 && !closing)
+        {
+            h2t_newline(&b,0);
+            (void) h2t_puts(&b,"- ");
+        }
+        else if (h2t_is(name," td th ") && !closing)
+        {
+            if (h2t_last(&b) != ' ' && h2t_last(&b) != '\n')
+                (void) h2t_putc(&b,' ');
+        }
+        else if (strcmp(name,"hr") == 0)
+        {
+            h2t_newline(&b,0);
+            (void) h2t_puts(&b,"------------------------------------------------------------");
+            h2t_newline(&b,0);
+        }
+        else if (strcmp(name,"img") == 0)
+        {
+            char
+                *alt = h2t_attr(p + 1,taglen,"alt");
+            if (alt && *alt)
+            {
+                (void) h2t_putc(&b,'[');
+                h2t_text(&b,alt,strlen(alt),utf8,cp1252,latin9,0);
+                (void) h2t_putc(&b,']');
+            }
+            if (alt)
+                free(alt);
+        }
+        else if (strcmp(name,"a") == 0)
+        {
+            if (!closing)
+            {
+                if (href)
+                    free(href);
+                href = h2t_attr(p + 1,taglen,"href");
+                a_start = b.len;
+            }
+            else if (href)
+            {
+                /* "text (url)", unless the text is the url or a mailto */
+                char
+                    *u = href;
+                if (mutilsStrncasecmp(u,"mailto:",7) == 0)
+                    u += 7;
+                if (*u && *u != '#' &&
+                    mutilsStrncasecmp(u,"javascript:",11) != 0 &&
+                    (b.len < a_start || strstr(b.s + a_start,u) == NULL))
+                {
+                    (void) h2t_puts(&b," (");
+                    h2t_text(&b,u,strlen(u),utf8,cp1252,latin9,0);
+                    (void) h2t_putc(&b,')');
+                }
+                free(href);
+                href = NULL;
+            }
+        }
+        if (strcmp(name,"pre") == 0)
+            pre = !closing;
+
+        p = *t ? t + 1 : t;
+    }
+    if (href)
+        free(href);
+
+    /* trim: no spaces at line starts, no trailing empty lines */
+    if (b.s == NULL)
+    {
+        b.s = ms_strdup0("");
+        return(b.s);
+    }
+    {
+        char
+            *r = b.s,
+            *w = b.s;
+        int
+            at_start = 1;
+        for (; *r; r++)
+        {
+            if (at_start && *r == ' ' && !pre)
+                continue;
+            at_start = (*r == '\n');
+            *w++ = *r;
+        }
+        *w = '\0';
+        while (w > b.s && (w[-1] == '\n' || w[-1] == ' '))
+            *--w = '\0';
+    }
+    (void) h2t_putc(&b,'\n');
+    return(b.s);
+}
+
+/*
+** read a (text) file into a NUL terminated string
+** returns malloc'ed content, NULL on error (message printed)
+*/
+char *read_text_file(const char *path,size_t max_size)
+{
+    FILE
+        *fp;
+    char
+        *s = NULL;
+    size_t
+        len = 0,
+        size = 0,
+        n;
+    char
+        chunk[8192];
+
+    fp = fopen(path,"rb");
+    if (fp == NULL)
+    {
+        errorMsg("Could not open file: %s (%s)",path,ERR_STR);
+        return(NULL);
+    }
+    while ((n = fread(chunk,1,sizeof(chunk),fp)) > 0)
+    {
+        if (len + n + 1 > max_size)
+        {
+            errorMsg("File is too large (more than %lu bytes): %s",
+                     (unsigned long) max_size,path);
+            (void) fclose(fp);
+            if (s)
+                free(s);
+            return(NULL);
+        }
+        if (len + n + 1 > size)
+        {
+            char
+                *ns;
+            size = (len + n + 1) * 2;
+            ns = (char *) realloc(s,size);
+            if (ns == NULL)
+            {
+                errorMsg("Out of memory reading %s",path);
+                (void) fclose(fp);
+                if (s)
+                    free(s);
+                return(NULL);
+            }
+            s = ns;
+        }
+        memcpy(s + len,chunk,n);
+        len += n;
+    }
+    (void) fclose(fp);
+    if (s == NULL)
+        return(ms_strdup0(""));
+    s[len] = '\0';
+    /* a NUL byte inside would cut the text: treat as an error */
+    if (strlen(s) != len)
+    {
+        errorMsg("File contains NUL bytes, not a text file: %s",path);
+        free(s);
+        return(NULL);
+    }
+    return(s);
+}
