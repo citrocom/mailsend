@@ -24,6 +24,9 @@
 #   OPENSSL_SHA256   checksum of the tarball, must match the version
 #   CROSS            default x86_64-w64-mingw32- (i686-w64-mingw32- with -32)
 #   KEEP_BUILD=1     keep the OpenSSL build directory
+#   OPENSSL_SMALL=1  build a small OpenSSL with only what mailsend needs
+#                    (in <work dir>/openssl-win64-small or -win32-small).
+#                    The exe is about 2 MB smaller, see doc/small-windows-build.md
 #
 set -e
 
@@ -80,6 +83,27 @@ mkdir -p "$DIR"
 DIR=$(cd "$DIR" && pwd)
 PREFIX=$DIR/openssl-win$BITS
 
+# OPENSSL_SMALL=1: TLS 1.2/1.3, AES (with AES-NI), ChaCha20/Poly1305, RSA,
+# ECDSA, X25519, ML-KEM, SHA-1/2/3, MD5 (CRAM-MD5), certificate verification
+# and the Windows certificate store stay; old or unused algorithms and
+# protocols are not built. -Os and function sections let the linker drop
+# unused code (Makefile.mingw links with --gc-sections).
+SMALL_OPTS="no-docs no-apps no-legacy no-engine no-dso no-module no-comp \
+    no-srp no-ssl3 no-dtls no-ocsp no-cms no-ts no-ct no-srtp no-cmp \
+    no-http no-camellia no-aria no-sm2 no-quic no-sm3 no-sm4 \
+    no-whirlpool no-mdc2 no-rmd160 no-rc2 no-rc4 no-rc5 no-idea \
+    no-seed no-bf no-cast no-des no-gost no-siphash no-scrypt \
+    no-argon2 no-ssl-trace no-sctp no-padlockeng no-capieng \
+    no-afalgeng no-ktls no-ec2m no-dsa no-blake2 no-ocb no-siv \
+    no-ml-dsa no-slh-dsa no-psk no-ui-console"
+SMALL_CFLAGS="-Os -ffunction-sections -fdata-sections"
+if [ -n "$OPENSSL_SMALL" ]; then
+    PREFIX=$DIR/openssl-win$BITS-small
+else
+    SMALL_OPTS=""
+    SMALL_CFLAGS=""
+fi
+
 sha256() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
     else shasum -a 256 "$1" | cut -d' ' -f1; fi
@@ -109,9 +133,10 @@ else
     cd "openssl-$OPENSSL_VERSION"
 
     echo "== configuring and building OpenSSL (a few minutes)"
-    ./Configure $OSSL_TARGET no-shared no-tests \
+    ./Configure $OSSL_TARGET no-shared no-tests $SMALL_OPTS \
         --cross-compile-prefix=$CROSS \
-        --prefix="$PREFIX" --openssldir="$PREFIX/ssl" --libdir=lib
+        --prefix="$PREFIX" --openssldir="$PREFIX/ssl" --libdir=lib \
+        $SMALL_CFLAGS
     make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)" build_libs
     make install_dev
 

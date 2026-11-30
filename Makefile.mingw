@@ -31,7 +31,8 @@ DEFINES  = -DWINNT=1 -DWIN32 -DHAVE_MALLOC_H -DHAVE_STRING_H=1 \
 CFLAGS   = -O2 -Wall -Wno-unused-variable -Wno-unused-label \
            -Wno-unused-but-set-variable -Wno-pointer-sign \
            -Wno-deprecated-declarations $(INCLUDES) $(DEFINES)
-LDFLAGS  = -static -s
+# --gc-sections drops unused functions (see OPENSSL_SMALL in scripts/mk_mingw.sh)
+LDFLAGS  = -static -s -Wl,--gc-sections
 LIBS     = $(OPENSSL_DIR)/lib/libssl.a $(OPENSSL_DIR)/lib/libcrypto.a \
            -lws2_32 -lcrypt32 -luser32 -ladvapi32 -lgdi32 -lbcrypt -lshell32
 
