@@ -323,7 +323,7 @@ int main(int argc,char **argv)
 
     g_verbose=0;
     g_connect_timeout = DEFAULT_CONNECT_TIMEOUT; /* 5 secs */
-    g_read_timeout = DEFAULT_READ_TIMEOUT; /* 5 secs */
+    g_read_timeout = DEFAULT_READ_TIMEOUT; /* 10 secs */
     g_quiet=0;
     g_wait_for_cr=0;
     g_do_auth=0;

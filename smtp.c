@@ -62,6 +62,9 @@ static SOCKET smtpConnect(char *smtp_server,int port)
         return (INVALID_SOCKET);
     }
 
+    /* read/write timeouts, also effective for TLS (-ssl, STARTTLS) */
+    msock_set_timeouts(sfd,g_read_timeout);
+
     /* set the socket to msock lib's static place, not thread safe*/
     msock_set_socket(sfd);
 

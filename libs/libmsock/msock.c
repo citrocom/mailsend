@@ -2,6 +2,7 @@
 /* muquit@Aug-20-2005  Mar 01  Eastern Standard Time 2001 */
 
 #include "msock.h"
+#include <stdarg.h> /* for msock_msg() */
 
 #ifdef HAVE_OPENSSL
 static SSL      *s_ssl=NULL;
@@ -16,6 +17,79 @@ static FILE     *s_logfp = NULL;
 #endif /* WINNT */
 
 static int debug = 0;
+
+/*
+** all messages of this library go through msock_msg(). The
+** application can install a function (msock_set_msg_func) that writes
+** them to its log file as well; before, errors went either to the log
+** file (without fflush) or to stderr, diagnostics only to stderr.
+*/
+static void (*s_msg_func)(int level,const char *msg) = NULL;
+
+void msock_set_msg_func(void (*fn)(int level,const char *msg))
+{
+    s_msg_func = fn;
+}
+
+/*
+** why the last clientSocket() call failed (MSOCK_CONNECT_*),
+** so that the application can report the reason clearly (exit code 2).
+*/
+static int s_connect_failure = MSOCK_CONNECT_OK;
+static char s_connect_detail[256] = "";
+
+int msock_connect_failure(void)
+{
+    return(s_connect_failure);
+}
+
+/* NEW: system error text for MSOCK_CONNECT_OTHER (else empty) */
+const char *msock_connect_failure_detail(void)
+{
+    return(s_connect_detail);
+}
+
+/* NEW: error text for a socket error code */
+static void msock_error_text(int err,char *buf,size_t bufsize)
+{
+#ifdef WINNT
+    DWORD
+        n;
+    n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM |
+                       FORMAT_MESSAGE_IGNORE_INSERTS,
+                       NULL,(DWORD) err,
+                       MAKELANGID(LANG_NEUTRAL,SUBLANG_DEFAULT),
+                       buf,(DWORD) bufsize,NULL);
+    if (n == 0)
+        (void) snprintf(buf,bufsize,"error %d",err);
+    while (n > 0 && (buf[n-1] == '\r' || buf[n-1] == '\n' || buf[n-1] == ' ' ||
+                     buf[n-1] == '.'))
+        buf[--n] = '\0';
+#else
+    (void) snprintf(buf,bufsize,"%s",strerror(err));
+#endif /* WINNT */
+}
+
+static void msock_msg(int level,const char *fmt,...)
+{
+    char
+        mbuf[2048];
+    va_list
+        ap;
+
+    va_start(ap,fmt);
+    (void) vsnprintf(mbuf,sizeof(mbuf),fmt,ap);
+    va_end(ap);
+    if (s_msg_func != NULL)
+    {
+        s_msg_func(level,mbuf);
+    }
+    else
+    {
+        (void) fputs(mbuf,stderr);
+        (void) fflush(stderr);
+    }
+}
 
 void msock_set_logfp(FILE *logfp)
 {
@@ -109,9 +183,17 @@ void msock_print_winsock_error(void)
                   (LPSTR) &error_string,
                   0,
                   0);
-    (void) fprintf(s_logfp,"Winsock error[%d]: %s\n",
+    if (error_string != NULL)
+    {
+        /* FormatMessage() ends the text with CR LF */
+        size_t
+            len = strlen(error_string);
+        while (len > 0 && (error_string[len-1] == '\r' || error_string[len-1] == '\n'))
+            error_string[--len] = '\0';
+    }
+    msock_msg(MSOCK_MSG_ERROR,"Winsock error[%d]: %s\n",
             error_code,
-            error_string);
+            error_string ? error_string : "");
     LocalFree(error_string);
     return;
 }
@@ -171,7 +253,7 @@ void msock_print_error(void)
 #ifdef WINNT
     msock_print_winsock_error();
 #else
-    (void) fprintf(s_logfp,"Socket Error: [%d]: %s\n",
+    msock_msg(MSOCK_MSG_ERROR,"Socket Error: [%d]: %s\n",
             errno,
             strerror(errno));
 #endif /* WINNT */
@@ -211,14 +293,14 @@ void msock_print_ipaddr(struct addrinfo *res)
             ipstringbuffer, &ipbufferlength );
     if (iRetval)
     {
-        (void) fprintf(stderr," WSAAddressToString failed with %u\n",
+        msock_msg(MSOCK_MSG_DEBUG," WSAAddressToString failed with %u\n",
                 WSAGetLastError() );
     }
     else
     {
         if (debug)
         {
-            (void) fprintf(stderr," IP address: %s\n",ipstringbuffer);
+            msock_msg(MSOCK_MSG_DEBUG," IP address: %s\n",ipstringbuffer);
         }
     }
 #else
@@ -231,7 +313,7 @@ void msock_print_ipaddr(struct addrinfo *res)
                     buf,sizeof(buf) - 1);
             if (debug)
             {
-                (void) fprintf(stderr," IPv4 address: %s\n",buf);
+                msock_msg(MSOCK_MSG_DEBUG," IPv4 address: %s\n",buf);
             }
             break;
         }
@@ -241,13 +323,13 @@ void msock_print_ipaddr(struct addrinfo *res)
                     buf,sizeof(buf) - 1);
             if (debug)
             {
-                (void) fprintf(stderr," IPv6 address: %s\n",buf);
+                msock_msg(MSOCK_MSG_DEBUG," IPv6 address: %s\n",buf);
             }
             break;
         }
         default:
         {
-            (void) fprintf(stderr,"Error: Uknown AF family\n");
+            msock_msg(MSOCK_MSG_ERROR,"Error: Uknown AF family\n");
         }
     }
 #endif /* WINNT */
@@ -261,33 +343,126 @@ void msock_print_ipaddr(void *res)
 
 
 /*
-** It is assumed that the socket is a blocking socket. In order to
-** timeout the connect(), socket is made non-blocking and changed 
-** back to blocking after a successful connect, because lot of other calls 
-** are blocking. Someday I might change everything to non-blocking.
+** Set receive and send timeouts on a connected socket. They also apply to
+** TLS (SSL_read/SSL_write work on the same socket), which before had no
+** timeout at all with -ssl and could hang forever.
+*/
+void msock_set_timeouts(SOCKET sock_fd,int timeout)
+{
+#ifdef WINNT
+    DWORD
+        ms = (DWORD) timeout * 1000;
+#else
+    struct timeval
+        tv;
+#endif /* WINNT */
+
+    if (sock_fd == INVALID_SOCKET || timeout <= 0)
+        return;
+#ifdef WINNT
+    setsockopt(sock_fd,SOL_SOCKET,SO_RCVTIMEO,(const char *) &ms,sizeof(ms));
+    setsockopt(sock_fd,SOL_SOCKET,SO_SNDTIMEO,(const char *) &ms,sizeof(ms));
+#else
+    tv.tv_sec = timeout;
+    tv.tv_usec = 0;
+    setsockopt(sock_fd,SOL_SOCKET,SO_RCVTIMEO,(char *) &tv,sizeof(tv));
+    setsockopt(sock_fd,SOL_SOCKET,SO_SNDTIMEO,(char *) &tv,sizeof(tv));
+#endif /* WINNT */
+}
+
+/* NEW: store an error code so that msock_print_error() shows it */
+static void msock_set_errno(int err)
+{
+#ifdef WINNT
+    WSASetLastError(err);
+#else
+    errno = err;
+#endif /* WINNT */
+}
+
+/*
+** Wait for a non-blocking connect() to finish.
+** A writable socket does NOT mean the connection succeeded: the result
+** must be read with SO_ERROR. On Windows a failed connect is signalled in
+** the exception set, so that is checked as well (before, a refused
+** connection was reported as timeout on Windows).
+** returns 0 if connected, -1 on error (error code set), -2 on timeout
+*/
+static int wait_for_connect(SOCKET sock_fd,int connect_timeout)
+{
+    fd_set
+        wfds,
+        efds;
+    struct timeval
+        tv;
+    int
+        rc,
+        err = 0;
+#ifdef WINNT
+    int
+        len = sizeof(err);
+#else
+    socklen_t
+        len = sizeof(err);
+#endif /* WINNT */
+
+    FD_ZERO(&wfds);
+    FD_ZERO(&efds);
+    FD_SET(sock_fd,&wfds);
+    FD_SET(sock_fd,&efds);
+    tv.tv_sec = connect_timeout;
+    tv.tv_usec = 0;
+
+    rc = select((int) sock_fd + 1,NULL,&wfds,&efds,&tv);
+    if (rc == 0)
+        return(-2);
+    if (rc < 0)
+        return(-1);
+
+    if (getsockopt(sock_fd,SOL_SOCKET,SO_ERROR,(void *) &err,&len) != 0)
+        return(-1);
+    if (err != 0)
+    {
+        msock_set_errno(err);
+        return(-1);
+    }
+    return(0);
+}
+
+/*
+** Connect to address:port with a timeout (per address).
+** all messages via msock_msg() (also into the log file)
+** the reason of a failure is classified (msock_connect_failure()):
+**        DNS, refused, timeout, other; over all addresses refused wins over
+**        timeout wins over other (before: the last address' error); the
+**        outcome of every address is logged with its reason
+** All addresses returned by getaddrinfo() are tried in order, so e.g. a
+** broken IPv6 route falls back to IPv4 (before, only the first address
+** was tried).
 **
-** returns a blocking SOCKET on success INVALID_SOCKET on failure 
+** returns a blocking SOCKET on success INVALID_SOCKET on failure
 */
 SOCKET clientSocket(int use, char *address,int port, int connect_timeout)
 {
     SOCKET
-        sock_fd;
-
-    struct sockaddr_in
-        sa;
-
-    struct in_addr
-        *addr;
-
-    struct timeval
-        tv;
-
-    fd_set
-        fdset;
+        sock_fd = INVALID_SOCKET;
 
     int
         eno,
-        rc;
+        rc = -1,
+        timed_out = 0,
+        saved_err = 0,
+        any_refused = 0,        /* outcome over all addresses */
+        refused_err = 0,
+        any_timeout = 0,
+        other_err = 0;
+    char
+        etext[256];
+#ifdef HAVE_GETADDRINFO
+    int
+        gai_rc;
+#endif /* HAVE_GETADDRINFO */
+
 #ifdef HAVE_GETADDRINFO
     char
         service[64];
@@ -295,8 +470,12 @@ SOCKET clientSocket(int use, char *address,int port, int connect_timeout)
     struct addrinfo
         hints,
         *cur,
-        *res,
-        *ressave;
+        *res;
+#else
+    struct sockaddr_in
+        sa;
+    struct in_addr
+        *addr;
 #endif /* HAVE_GETADDRINFO */
 
 
@@ -304,12 +483,13 @@ SOCKET clientSocket(int use, char *address,int port, int connect_timeout)
     rc=initWinSock();
     if (rc != 0)
         return(INVALID_SOCKET);
+    rc = -1;
 #endif /* WINNT */
 
 #ifdef HAVE_GETADDRINFO
     if (debug)
     {
-        (void) fprintf(stderr,"> libmsock: using getaddrinfo\n");
+        msock_msg(MSOCK_MSG_DEBUG,"> libmsock: using getaddrinfo\n");
     }
     memset(&hints, 0, sizeof(struct addrinfo));
     hints.ai_family = PF_UNSPEC;
@@ -324,102 +504,121 @@ SOCKET clientSocket(int use, char *address,int port, int connect_timeout)
     (void) snprintf(service, sizeof(service) -1, "%d", port);
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
-    rc = getaddrinfo(address, service, &hints, &res);
-    if (rc != 0)
+    s_connect_failure = MSOCK_CONNECT_OK;
+    s_connect_detail[0] = '\0';
+    gai_rc = getaddrinfo(address, service, &hints, &res);
+    if (gai_rc != 0)
     {
-        (void) fprintf(stderr,"Error: Could not find host \"%s\"\n",address);
+        /* with the reason of the resolver */
+        size_t
+            elen;
+        s_connect_failure = MSOCK_CONNECT_DNS;
+        (void) snprintf(etext,sizeof(etext),"%s",gai_strerror(gai_rc));
+        /* Windows texts end with ". " or CR LF */
+        elen = strlen(etext);
+        while (elen > 0 && (etext[elen-1] == ' ' || etext[elen-1] == '\r' ||
+                            etext[elen-1] == '\n' || etext[elen-1] == '.'))
+            etext[--elen] = '\0';
+        msock_msg(MSOCK_MSG_ERROR,
+                  "Error: Could not find host \"%s\" (DNS: %s)\n",
+                  address, etext);
         return(INVALID_SOCKET);
     }
-    ressave = res;
-    rc = (-1);
+
     for (cur=res; cur != NULL; cur = cur->ai_next)
     {
         if (debug)
         {
-            switch (cur->ai_family)
-            {
-                case AF_UNSPEC:
-                {
-                    if (debug)
-                    {
-                        (void) fprintf(stderr,"> AF_UNSPEC\n");
-                    }
-                    break;
-                }
-                case AF_INET:
-                {
-                    if (debug)
-                    {
-                        (void) fprintf(stderr,"> AF_INET IPv4\n");
-                    }
-                    break;
-                }
-                case AF_INET6:
-                {
-                    if (debug)
-                    {
-                        (void) fprintf(stderr,"> AF_INET6\n");
-                    }
-                    break;
-                }
-            }
+            msock_msg(MSOCK_MSG_DEBUG,"> %s\n",
+                    cur->ai_family == AF_INET6 ? "AF_INET6" : "AF_INET IPv4");
             msock_print_ipaddr(cur);
         }
-        sock_fd = socket(cur->ai_family,
-                         cur->ai_socktype,
-                         cur->ai_protocol);
-        if (sock_fd >= 0)
+        sock_fd = socket(cur->ai_family,cur->ai_socktype,cur->ai_protocol);
+        if (sock_fd == INVALID_SOCKET)
         {
-            msock_make_socket_nonblocking(sock_fd);
-            /*
-            ** Try the current addrinfo
-            ** Patch by https://code.google.com/p/mailsend/issues/detail?id=34
-            */
-            rc = connect(sock_fd, cur->ai_addr, cur->ai_addrlen);
-            eno = msock_get_errno(sock_fd);
+            /* remember the error, e.g. IPv6 not available */
+#ifdef WINNT
+            other_err = WSAGetLastError();
+#else
+            other_err = errno;
+#endif /* WINNT */
             if (debug)
             {
-                (void) fprintf(stderr,"> EINPROGRESS=%d,EWOULDBLOCK=%d\n",
-                        EINPROGRESS,EWOULDBLOCK);
-                (void) fprintf(stderr,"> connect(): socket=%d,rc=%d, errno=%d\n",
-                        sock_fd,rc,eno);
+                msock_error_text(other_err,etext,sizeof(etext));
+                msock_msg(MSOCK_MSG_DEBUG,"> could not create socket (%s), "
+                          "trying next address\n",etext);
             }
-            if (rc != 0)
+            continue;
+        }
+
+        msock_make_socket_nonblocking(sock_fd);
+        rc = connect(sock_fd, cur->ai_addr, (int) cur->ai_addrlen);
+        if (rc != 0)
+        {
+            eno = msock_get_errno(sock_fd);
+            if (eno == EINPROGRESS || eno == EWOULDBLOCK)
+                rc = wait_for_connect(sock_fd,connect_timeout);
+            else
             {
-                if (eno == EINPROGRESS ||
-                    eno == EWOULDBLOCK)
-                {
-                    /*
-                    ** our socket is non blocking.
-                    ** we need this to timout connection .
-                    ** we'll make the socket blocking again at the end 
-                    */
-                    rc = 0;
-                    if (debug)
-                    {
-                        (void) fprintf(stderr,"> Try socket %d\n",sock_fd);
-                    }
-                    break;
-                }
+                /*
+                ** keep the error: on Windows the getsockopt() inside
+                ** msock_get_errno() resets WSAGetLastError() to 0
+                */
+                msock_set_errno(eno);
+                rc = -1;
+            }
+        }
+        if (rc == 0)
+            break;                      /* connected */
+
+        /*
+        ** outcome per address with the reason; over all addresses
+        ** "refused" wins over "timeout" wins over other errors
+        */
+        if (rc == -2)
+        {
+            any_timeout = 1;
+            if (debug)
+                msock_msg(MSOCK_MSG_DEBUG,"> connection timed out after %d "
+                          "seconds, trying next address\n",connect_timeout);
+        }
+        else
+        {
+#ifdef WINNT
+            saved_err = WSAGetLastError();
+#else
+            saved_err = errno;
+#endif /* WINNT */
+            if (saved_err == ECONNREFUSED)
+            {
+                any_refused = 1;
+                refused_err = saved_err;
             }
             else
             {
-                msock_close_socket(sock_fd);
+                other_err = saved_err;
+            }
+            if (debug)
+            {
+                msock_error_text(saved_err,etext,sizeof(etext));
+                msock_msg(MSOCK_MSG_DEBUG,"> %s, trying next address\n",
+                          saved_err == ECONNREFUSED ?
+                          "connection refused" : etext);
             }
         }
+        msock_close_socket(sock_fd);
+        sock_fd = INVALID_SOCKET;
     }
-    freeaddrinfo(ressave);
-    if (rc != 0)
-    {
-        (void) fprintf(stderr,"Could not connect to %s:%d\n",address,port);
-        return(INVALID_SOCKET);
-    }
+    freeaddrinfo(res);
 
 #else
+    s_connect_failure = MSOCK_CONNECT_OK;
+    s_connect_detail[0] = '\0';
     addr=atoAddr(address);
     if (addr == NULL)
     {
-        (void) fprintf(stderr,"Error: Invalid address: %s\n",address);
+        s_connect_failure = MSOCK_CONNECT_DNS;
+        msock_msg(MSOCK_MSG_ERROR,"Error: Invalid address: %s\n",address);
         return(INVALID_SOCKET);
     }
     memset((char *) &sa,0,sizeof(sa));
@@ -427,49 +626,80 @@ SOCKET clientSocket(int use, char *address,int port, int connect_timeout)
     sa.sin_port=htons(port);
     sa.sin_addr.s_addr=addr->s_addr;
 
-    /* open the socket */
-    sock_fd=socket(AF_INET,SOCK_STREAM,PF_UNSPEC);
+    sock_fd=socket(AF_INET,SOCK_STREAM,0);
     if (sock_fd == INVALID_SOCKET)
     {
-        (void) fprintf(stderr," Could not create socket\n");
+        msock_msg(MSOCK_MSG_ERROR," Could not create socket\n");
         return(INVALID_SOCKET);
     }
-    
-    /* make the socket non-blocking */
     msock_make_socket_nonblocking(sock_fd);
     rc=connect(sock_fd,(struct sockaddr *) &sa,sizeof(sa));
-#endif /* HAVE_GETADDRINFO */
-    /* connect */
-    if (rc != 0 )
+    if (rc != 0)
     {
         eno = msock_get_errno(sock_fd);
-        if (eno == ECONNREFUSED)
+        if (eno == EINPROGRESS || eno == EWOULDBLOCK)
+            rc = wait_for_connect(sock_fd,connect_timeout);
+        else
         {
-            msock_print_error();
-            msock_close_socket(sock_fd);
-            return(INVALID_SOCKET);
+            msock_set_errno(eno);
+            rc = -1;
         }
     }
-
-    FD_ZERO(&fdset);
-    FD_SET(sock_fd, &fdset);
-
-    tv.tv_sec = connect_timeout;
-    tv.tv_usec = 0;
-
-    rc = select(sock_fd + 1, NULL, &fdset, NULL, &tv);
-    if (rc == -1)
+    if (rc != 0)
     {
-        (void) fprintf(stderr,"Fatal select() error\n");
+        timed_out = (rc == -2);
+#ifdef WINNT
+        saved_err = WSAGetLastError();
+#else
+        saved_err = errno;
+#endif /* WINNT */
+        /* same classification as in the getaddrinfo branch */
+        if (timed_out)
+            any_timeout = 1;
+        else if (saved_err == ECONNREFUSED)
+        {
+            any_refused = 1;
+            refused_err = saved_err;
+        }
+        else
+            other_err = saved_err;
         msock_close_socket(sock_fd);
-        return (INVALID_SOCKET);
+        sock_fd = INVALID_SOCKET;
     }
-    if (rc == 0)
+#endif /* HAVE_GETADDRINFO */
+
+    if (sock_fd == INVALID_SOCKET)
     {
-        (void) fprintf(stderr,"Error: Connection to %s:%d timed out after %d seconds\n",
-            address, port, connect_timeout);
-        msock_close_socket(sock_fd);
-        return (INVALID_SOCKET);
+        /*
+        ** one clear reason over all addresses (before, the error of
+        ** the last address was reported): refused > timeout > other
+        */
+        if (any_refused)
+        {
+            s_connect_failure = MSOCK_CONNECT_REFUSED;
+            msock_error_text(refused_err,etext,sizeof(etext));
+            msock_msg(MSOCK_MSG_ERROR,
+                "Error: Connection to %s:%d refused (%s)\n",
+                address, port, etext);
+        }
+        else if (any_timeout)
+        {
+            s_connect_failure = MSOCK_CONNECT_TIMEOUT;
+            msock_msg(MSOCK_MSG_ERROR,
+                "Error: Connection to %s:%d timed out after %d seconds\n",
+                address, port, connect_timeout);
+        }
+        else
+        {
+            s_connect_failure = MSOCK_CONNECT_OTHER;
+            msock_error_text(other_err,etext,sizeof(etext));
+            (void) snprintf(s_connect_detail,sizeof(s_connect_detail),
+                            "%s",etext);
+            msock_msg(MSOCK_MSG_ERROR,
+                "Error: Connection to %s:%d failed (%s)\n",
+                address, port, etext);
+        }
+        return(INVALID_SOCKET);
     }
 
     /* make the socket blocking again*/
@@ -539,6 +769,36 @@ int sockPuts(SOCKET sock,char *str)
     return (sockWrite(sock,str,strlen(str)));
 }
 
+/* NEW: 1 if the last socket error was a (read/write) timeout */
+static int msock_last_error_is_timeout(void)
+{
+#ifdef WINNT
+    return(WSAGetLastError() == WSAETIMEDOUT);
+#else
+    return(errno == EAGAIN || errno == EWOULDBLOCK);
+#endif /* WINNT */
+}
+
+/* NEW: report a read error. n: return value of recv()/SSL_read(): 0 = closed by peer, < 0 = error */
+static void msock_report_read_error(int n)
+{
+    if (n == 0)
+    {
+        /* errno is not set in this case, do not print a stale error */
+        msock_msg(MSOCK_MSG_ERROR,"Error: Connection closed by the server\n");
+    }
+    else if (msock_last_error_is_timeout())
+    {
+        msock_msg(MSOCK_MSG_ERROR,"Error: No reply from the server within the "
+                       "read timeout (see -read-timeout)\n");
+    }
+    else
+    {
+        msock_print_error();
+        msock_msg(MSOCK_MSG_ERROR,"Error: Connection is closed unexpectedly\n");
+    }
+}
+
 int sockGets(SOCKET sockfd,char *str,size_t count, int read_timeout)
 {
     int
@@ -566,17 +826,11 @@ int sockGets(SOCKET sockfd,char *str,size_t count, int read_timeout)
 #if defined(SO_RCVTIMEO)
     tv.tv_sec = read_timeout;
     tv.tv_usec = 0;
-    if (debug)
-    {
-        (void) fprintf(stderr,"> Setting read timeout to: %d seconds\n", read_timeout);
-    }
+    /* no debug message here: it was written for every line read */
 #ifndef WINNT
     setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (char *)&tv, sizeof(struct timeval));
 #else
-    if (debug)
-    {
-        (void) fprintf(stderr,"> Windows Setting read timeout to: %d seconds\n", read_timeout);
-    }
+    /* no debug message here: it was written for every line read */
     setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&dwTime, sizeof(dwTime));
 #endif 
 
@@ -590,10 +844,9 @@ int sockGets(SOCKET sockfd,char *str,size_t count, int read_timeout)
         if (bytesRead <= 0)
         {
             /*
-            ** the other side may have closed unexpectedly
+            ** timeout, or the other side may have closed unexpectedly
             */
-            msock_print_error();
-            (void) fprintf(stderr,"Error: Connection is closed unexpectedly\n");
+            msock_report_read_error(bytesRead);
             return (-1);
         }
         lastRead=buf[0];
@@ -634,10 +887,9 @@ int sockGetsSSL(SSL *ssl,char *str,size_t count)
         if (bytesRead <= 0)
         {
             /*
-            ** the other side may have closed unexpectedly
+            ** timeout, or the other side may have closed unexpectedly
             */
-            msock_print_error();
-            (void) fprintf(stderr,"Error: Connection is closed unexpectedly\n");
+            msock_report_read_error(bytesRead);
             return (-1);
         }
         lastRead=buf[0];
@@ -674,16 +926,16 @@ int msock_gets(char *str,size_t count, int read_timeout)
     return(-1);
 }
 
-/* must be called after msock_set_socket() */
-/* must be called after msock_set_ssl() if SSL is on */
 /*
-** DATA mode (between "354" and the terminating "."), see RFC 5321:
-**  - dot-stuffing (section 4.5.2): a '.' at the start of a line is doubled.
-**    Without it a line "." in the body ends the mail early, and the rest of
-**    the body would be executed by the server as SMTP commands.
-**  - line ending normalization (section 2.3.8): a bare LF is sent as CRLF,
-**    so that the server and mailsend agree on where a line (and therefore
-**    the mail) ends ("SMTP smuggling", e.g. "\n.\r\n" or "\n.\n").
+** SMTP DATA mode. While enabled (between DATA/354 and the final
+** "\r\n.\r\n") everything written with msock_puts() is filtered:
+**
+**  - dot-stuffing (RFC 5321, section 4.5.2): every line that starts
+**    with '.' gets an additional '.' prepended. Without this a line
+**    consisting of a single '.' would end the mail prematurely and the
+**    rest of the content would be interpreted as SMTP commands.
+**  - line ending normalization: a bare LF is sent as CRLF. Many servers
+**    (e.g. Postfix >= 3.9) reject mails with bare LF line endings.
 */
 static int s_data_mode = 0;
 static int s_at_line_start = 1;
@@ -696,22 +948,44 @@ void msock_set_data_mode(int on)
     s_last_was_cr = 0;
 }
 
+/*
+** Remembers if any write failed. Most callers do not check the return
+** value of msock_puts(), so the SMTP code checks this flag before it
+** reports success (a broken connection was reported as success before).
+*/
+static int s_write_failed = 0;
+
+int msock_write_failed(void)
+{
+    return(s_write_failed);
+}
+
 /* write count bytes, return count on success, <= 0 on failure */
 static int msock_write_raw(char *str, size_t count)
 {
+    int
+        n;
     if (count == 0)
         return(0);
     if (! msock_is_ssl_on())
     {
-        return(sockWrite(msock_get_socket(),str,count));
+        n = sockWrite(msock_get_socket(),str,count);
     }
+    else
+    {
 #ifdef HAVE_OPENSSL
-    return(sockWriteSSL(msock_get_ssl(),str,count));
+        n = sockWriteSSL(msock_get_ssl(),str,count);
 #else
-    return(-1);
+        n = -1;
 #endif /* HAVE_OPENSSL */
+    }
+    if (n <= 0)
+        s_write_failed = 1;
+    return(n);
 }
 
+/* must be called after msock_set_socket() */
+/* must be called after msock_set_ssl() if SSL is on */
 int msock_puts(char *str)
 {
     size_t

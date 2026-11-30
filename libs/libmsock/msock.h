@@ -14,7 +14,10 @@
 /* for getaddrinfo in win2k */
 #include <ws2tcpip.h>
 #include <wspiapi.h>
+/* _snprintf only for old MSVC, see mutils.h */
+#if defined(_MSC_VER) && _MSC_VER < 1900
 #define snprintf _snprintf
+#endif
 #else
 
 #include <stdio.h>
@@ -78,7 +81,21 @@ void   msock_turn_ssl_off(void);
 int    msock_is_ssl_on(void);
 int    msock_gets(char *buf,size_t bufsiz, int connect_timeout);
 int    msock_puts(char *str);
-void   msock_set_data_mode(int on);
+void   msock_set_data_mode(int on); /* /new */
+int    msock_write_failed(void);
+void   msock_set_timeouts(SOCKET sock_fd,int timeout);
+/* message hook: level is MSOCK_MSG_ERROR or MSOCK_MSG_DEBUG */
+#define MSOCK_MSG_DEBUG 0
+#define MSOCK_MSG_ERROR 1
+void   msock_set_msg_func(void (*fn)(int level,const char *msg));
+/* why clientSocket() failed, see msock_connect_failure() */
+#define MSOCK_CONNECT_OK        0
+#define MSOCK_CONNECT_DNS       1   /* host name could not be resolved */
+#define MSOCK_CONNECT_REFUSED   2   /* connection refused (port closed) */
+#define MSOCK_CONNECT_TIMEOUT   3   /* no answer within the connect timeout */
+#define MSOCK_CONNECT_OTHER     4   /* other error, e.g. network unreachable */
+int    msock_connect_failure(void);
+const char *msock_connect_failure_detail(void);
 void   msock_close_socket(SOCKET fd);
 void   msock_close(void);
 void   msock_make_socket_nonblocking(SOCKET sock_fd);
