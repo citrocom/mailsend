@@ -160,6 +160,7 @@ char *check_server_cap(char *what)
     return(NULL);
 }
 
+/* NEW: free function for clear_server_caps() */
 static void free_cap(void **data)
 {
     if (data && *data)
@@ -170,9 +171,9 @@ static void free_cap(void **data)
 }
 
 /*
-** Forget all server capabilities. Must be called after STARTTLS: the
-** capabilities received over the unencrypted connection can not be trusted
-** and are replaced by the ones from the new EHLO (RFC 3207, section 4.2).
+** forget all server capabilities. Must be called after STARTTLS: the
+** capabilities received over the unencrypted connection can not be
+** trusted and must be replaced by the ones from the new EHLO (RFC 3207).
 */
 void clear_server_caps(void)
 {
@@ -645,7 +646,8 @@ int addAddressesFromFileToList(char *address_file)
         errorMsg("Could not open address list file: %s",address_file);
         return (-1);
     }
-    while (fgets(buf,sizeof(buf)-1,fp) && !feof(fp))
+    /* note: no feof() check here, it dropped a last line without newline */
+    while (fgets(buf,sizeof(buf)-1,fp))
     {
         p=NULL;
        

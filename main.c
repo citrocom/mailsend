@@ -37,7 +37,8 @@ static void usage(void)
 "  +cc                   - do not ask for Carbon Copy",
 "  -ct   seconds         - Connect timeout. Default is 5 seconds",
 #if defined(SO_RCVTIMEO)
-"  -read-timeout seconds - Read timeout. Default is 5 seconds",
+/* default 10 seconds (was 5) */
+"  -read-timeout seconds - Read timeout. Default is 10 seconds",
 #endif /* SO_RCVTIMEO */
 "  -bc   bcc,bcc..       - blind carbon copy address/es",
 "  +bc                   - do not ask for Blind carbon copy",
@@ -72,9 +73,10 @@ static void usage(void)
 "  -rrr email_address    - request read receipts to this address",
 "  -rp                   - return-path address",
 "  -ssl                  - SMTP over SSL",
-"  -starttls             - use STARTTLS (abort if not possible)",
-"  -cafile file.pem      - verify the server certificate with these CAs",
-"  -no-verify            - do not verify the server certificate (insecure)",
+/* -starttls mandatory, new options -cafile and -no-verify */
+"  -starttls             - use STARTTLS (mandatory: abort if not available)",
+"  -cafile file          - verify server certificate against CAs in PEM file",
+"  -no-verify            - do NOT verify the server certificate (insecure!)",
 "  -auth                 - try CRAM-MD5,LOGIN,PLAIN in that order",
 "  -auth-cram-md5        - use AUTH CRAM-MD5 authentication",
 "  -auth-plain           - use AUTH PLAIN authentication",
@@ -107,7 +109,26 @@ static void usage(void)
     (void) fprintf(stdout,"\n The options with * must be specified\n");
     (void) fprintf(stdout,
 " Environment variables:\n"
-"  SMTP_USER_PASS for plain text password (-pass)\n");
+"  SMTP_USER_PASS for plain text password (-pass)\n"
+"\n"
+" Exit codes:\n"
+"  0  mail accepted by the server\n"
+"  1  invalid options, local file problems, other errors\n"
+"  2  could not connect: connection refused (port closed or no service\n" /* / */
+"     on this port), rarely another network error (e.g. network\n"
+"     unreachable)\n"
+"  3  TLS error (handshake, certificate, STARTTLS not available)\n"
+"  4  authentication failed or not possible\n"
+"  5  rejected by the server (greeting, EHLO, sender, recipient, mail)\n"
+"  6  connection lost or no reply from the server after the connection\n"
+"     was established (-read-timeout)\n"
+"  7  host name of the SMTP server could not be resolved (DNS)\n"
+"  8  connection timed out: no answer within -ct seconds (server down,\n"
+"     wrong address or blocked by a firewall)\n"
+"\n"
+" Codes 2, 7 and 8 mean \"could not connect\". The reason is also shown\n"
+" in the error message and in the last line of the log file (-log):\n"
+" \"Finished, exit code N (reason)\"\n");
 }
 
 #if 0
@@ -188,10 +209,32 @@ static void show_examplesX(void)
 #endif /* if 0 */
 
 /*
-** Header/command injection protection: values that end up in SMTP commands
-** or mail headers must not contain CR or LF. Otherwise e.g. a subject
-** "x\r\nBcc: someone" taken from a script variable would add headers or
-** recipients, or an address "a@b\r\nRCPT TO:<c@d>" would add SMTP commands.
+/*
+** Copy a command line value into a fixed size buffer. Values that do not
+** fit are an error (before they were truncated silently, which led to
+** mysterious authentication failures with long passwords).
+** returns 0 on success, -1 if the value is too long
+*/
+static int copy_arg(char *dst,size_t dstsize,const char *value,
+                    const char *what)
+{
+    size_t
+        len = strlen(value);
+    if (len >= dstsize)
+    {
+        errorMsg("%s is too long (%lu characters, maximum is %lu)",
+                 what,(unsigned long) len,(unsigned long) (dstsize - 1));
+        return(-1);
+    }
+    memcpy(dst,value,len + 1);
+    return(0);
+}
+
+/*
+** Header/command injection protection: values that end up in SMTP
+** commands or mail headers must not contain CR or LF. Otherwise e.g. a
+** subject "x\r\nBcc: someone" taken from a script variable would add
+** headers or recipients.
 ** returns 0 if ok, -1 (after an error message) otherwise
 */
 static int check_no_crlf(const char *value,const char *what)
@@ -250,7 +293,7 @@ static int check_all_for_crlf(char *from,char *to,char *cc,char *bcc,
     err |= check_no_crlf(bcc,"the Bcc addresses (-bc)");
     err |= check_no_crlf(sub,"the subject (-sub)");
     err |= check_no_crlf(smtp_server,"the SMTP server name (-smtp)");
-    err |= check_no_crlf(helo_domain,"the domain (-d)");
+    err |= check_no_crlf(helo_domain,"the domain (-domain)");
     err |= check_no_crlf(rt,"the Reply-To address (-rt)");
     err |= check_no_crlf(rrr,"the read receipt address (-rrr)");
     err |= check_no_crlf(return_path_addr,"the return path (-rp)");
@@ -263,7 +306,6 @@ static int check_all_for_crlf(char *from,char *to,char *cc,char *bcc,
     err |= check_no_crlf(g_attach_name,"the attachment name (-aname)");
     err |= check_no_crlf(getenv("NOTIFY_RCPT"),"NOTIFY_RCPT");
 
-    /* -t, -cc, -bcc and the addresses entered interactively */
     for (l = getAddressList(); l; l = l->next)
     {
         ad = (Address *) l->data;
@@ -324,6 +366,7 @@ int main(int argc,char **argv)
     g_verbose=0;
     g_connect_timeout = DEFAULT_CONNECT_TIMEOUT; /* 5 secs */
     g_read_timeout = DEFAULT_READ_TIMEOUT; /* 10 secs */
+    g_exit_code = MS_EXIT_OK;
     g_quiet=0;
     g_wait_for_cr=0;
     g_do_auth=0;
@@ -333,12 +376,12 @@ int main(int argc,char **argv)
     g_auth_login=0;
     g_do_ssl=0;
     g_do_starttls=0;
-    g_tls_verify=1; /* verify the server certificate by default */
-    memset(g_cafile,0,sizeof(g_cafile));
     g_log_fp = NULL;
     g_show_attachment_in_log = 0;
     g_use_protocol = MSOCK_USE_AUTO; /* detect IPv4 or IPv6 */
     g_force = MUTILS_FALSE;
+    g_tls_verify = 1; /* verify server certificate by default */
+    memset(g_cafile, 0, sizeof(g_cafile));
 
     memset(g_log_file,0,sizeof(g_log_file));
     memset(g_username,0,sizeof(g_username));
@@ -509,6 +552,7 @@ int main(int argc,char **argv)
 
             case 'c':
             {
+                /* new option -cafile */
                 if (strcmp("cafile",option+1) == 0)
                 {
                     if (*option == '-')
@@ -879,8 +923,12 @@ int main(int argc,char **argv)
                             rc = 1;
                             goto ExitProcessing;
                         }
-                        (void) snprintf(g_userpass,sizeof(g_userpass)-1,
-                                        "%s",argv[i]);
+                        if (copy_arg(g_userpass,sizeof(g_userpass), /* error instead of truncation */
+                                     argv[i],"Password (-pass)") != 0)
+                        {
+                            rc = 1;
+                            goto ExitProcessing;
+                        }
                     }
 
                 }
@@ -990,11 +1038,12 @@ int main(int argc,char **argv)
 
             case 'n':
             {
+                /* new option -no-verify */
                 if (strcmp("no-verify",option+1) == 0)
                 {
                     if (*option == '-')
                     {
-                        g_tls_verify=0;
+                        g_tls_verify = 0;
                     }
                 }
                 else if (strncmp("name",option+1,3) == 0)
@@ -1008,8 +1057,12 @@ int main(int argc,char **argv)
                             rc = 1;
                             goto ExitProcessing;
                         }
-                        (void) snprintf(g_from_name,sizeof(g_from_name)-1,
-                                        "%s",argv[i]);
+                        if (copy_arg(g_from_name,sizeof(g_from_name), /* error instead of truncation */
+                                     argv[i],"Name (-name)") != 0)
+                        {
+                            rc = 1;
+                            goto ExitProcessing;
+                        }
                     }
                 }
                 else
@@ -1128,8 +1181,12 @@ int main(int argc,char **argv)
                             rc = 1;
                             goto ExitProcessing;
                         }
-                        (void) snprintf(g_username,sizeof(g_username)-1,
-                                        "%s",argv[i]);
+                        if (copy_arg(g_username,sizeof(g_username), /* error instead of truncation */
+                                     argv[i],"User name (-user)") != 0)
+                        {
+                            rc = 1;
+                            goto ExitProcessing;
+                        }
                     }
                 }
                 else
@@ -1335,7 +1392,12 @@ int main(int argc,char **argv)
     {
         if (*g_userpass == '\0')
         {
-            (void) snprintf(g_userpass,sizeof(g_userpass)-1,"%s",x);
+            if (copy_arg(g_userpass,sizeof(g_userpass),x, /* error instead of truncation */
+                         "Password (SMTP_USER_PASS)") != 0)
+            {
+                rc = 1;
+                goto ExitProcessing;
+            }
         }
     }
 
@@ -1348,12 +1410,15 @@ int main(int argc,char **argv)
     }
 #endif /* HAVE_OPENSSL */
 
-    /* the TLS setup (CA store) is only needed when TLS can be used */
-    if ((g_do_ssl || g_do_starttls || smtp_info) &&
-        initialize_openssl(cipher) != 0)
+    /* only set up TLS when it can be used (-ssl, -starttls, -info) */
+    if (g_do_ssl || g_do_starttls || smtp_info)
     {
-        rc = 1;
-        goto ExitProcessing;
+        if (initialize_openssl(cipher) != 0)
+        {
+            errorMsg("Could not initialize TLS");
+            rc = g_exit_code ? g_exit_code : MS_EXIT_TLS;
+            goto ExitProcessing;
+        }
     }
 
     if (port == -1)
@@ -1369,7 +1434,7 @@ int main(int argc,char **argv)
             helo_domain="localhost";
         rc = show_smtp_info(smtp_server,port,helo_domain);
         if (rc < 0)
-            rc = 1;
+            rc = g_exit_code ? g_exit_code : MS_EXIT_USAGE;
         goto ExitProcessing;
     }
 
@@ -1488,7 +1553,12 @@ int main(int argc,char **argv)
                 sub=xStrdup(x);
         }
 
-        if (g_do_ssl || g_do_starttls)
+        /*
+        ** ask for credentials only if authentication was requested; TLS
+        ** alone does not need them (e.g. a relay with STARTTLS but no AUTH).
+        ** Before, -ssl/-starttls always asked for user and password.
+        */
+        if (g_do_auth || g_auth_login || g_auth_plain || g_auth_cram_md5)
         {
             if (*g_username == '\0')
             {
@@ -1496,7 +1566,12 @@ int main(int argc,char **argv)
                 x=askFor(buf,sizeof(buf)-1,"Auth user: ",EMPTY_NOT_OK);
                 if (x)
                 {
-                    (void) snprintf(g_username,sizeof(g_username)-1,"%s",x);
+                    if (copy_arg(g_username,sizeof(g_username),x, /* error instead of truncation */
+                                 "User name") != 0)
+                    {
+                        rc = 1;
+                        goto ExitProcessing;
+                    }
                 }
             }
 
@@ -1581,7 +1656,8 @@ int main(int argc,char **argv)
 
     if (rc != 0)
     {
-        rc = 1;
+        /* specific exit code of the first detected error (see -help) */
+        rc = g_exit_code ? g_exit_code : MS_EXIT_USAGE;
     }
 
 ExitProcessing:

@@ -34,7 +34,7 @@
 #include <io.h>
 #include <share.h>
 #include <direct.h>
-#include <winsock2.h> /* for timeval */
+#include <winsock2.h> /* for timeval. lower case for MinGW */
 #define ftruncate chsize
 
 #ifdef getcwd
@@ -42,10 +42,18 @@
 #endif
 #define getcwd _getcwd
 
+/*
+** Only very old MSVC versions (before VS 2015) lack snprintf(). Their
+** _snprintf() does not NUL-terminate on truncation and returns -1, so it
+** must not be used with compilers that have a C99 snprintf() (MinGW-w64,
+** VS 2015+). Before, it was used for all Windows builds.
+*/
+#if defined(_MSC_VER) && _MSC_VER < 1900
 #ifdef snprintf
 #undef snprintf
 #endif
 #define snprintf _snprintf
+#endif
 
 #endif
 

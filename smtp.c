@@ -57,8 +57,48 @@ static SOCKET smtpConnect(char *smtp_server,int port)
     sfd=clientSocket(g_use_protocol, smtp_server,port, g_connect_timeout);
     if (sfd == INVALID_SOCKET)
     {
-        errorMsg("Could not connect to SMTP server \"%s\" at port %d",
-                smtp_server,port);
+        /*
+        ** exit code 2 has three main reasons: say which one
+        */
+        const char
+            *reason;
+        char
+            rbuf[200];
+        int
+            code = MS_EXIT_CONNECT;
+        switch (msock_connect_failure())
+        {
+            case MSOCK_CONNECT_DNS:
+                reason = "host name could not be resolved (DNS)";
+                code = MS_EXIT_DNS;     /* exit code 7 */
+                break;
+            case MSOCK_CONNECT_REFUSED:
+                reason = "connection refused (port closed or no service "
+                         "on this port)";
+                break;
+            case MSOCK_CONNECT_TIMEOUT:
+                (void) snprintf(rbuf,sizeof(rbuf),
+                    "connection timed out after %d seconds (no answer: server "
+                    "down, wrong address or blocked by a firewall)",
+                    g_connect_timeout);
+                reason = rbuf;
+                code = MS_EXIT_CONNTIMEOUT; /* exit code 8 */
+                break;
+            default:
+                /* e.g. network or host unreachable, IPv6 not available */
+                if (*msock_connect_failure_detail() != '\0')
+                {
+                    (void) snprintf(rbuf,sizeof(rbuf),"network error: %s",
+                                    msock_connect_failure_detail());
+                    reason = rbuf;
+                }
+                else
+                    reason = "network error (e.g. network or host unreachable)";
+                break;
+        }
+        errorMsg("Could not connect to SMTP server \"%s\" at port %d: %s",
+                smtp_server,port,reason);
+        set_exit_code_reason(code,reason); /* exit code, reason, 2/7/8 */
         return (INVALID_SOCKET);
     }
 
@@ -125,28 +165,36 @@ int read_smtp_line(void)
     memset(lbuf,0,sizeof(lbuf));
     /* read a line */
     n=msock_gets(lbuf,sizeof(lbuf)-1, g_read_timeout);
+    if (n < 0)
+    {
+        /* closed by the server, timeout or socket error */
+        set_exit_code(MS_EXIT_CONNLOST);
+    }
     if (n < 3 )
     {
         /*errorMsg("Error reading SMTP line, read %d bytes",n);*/
         return(-1);
     }
     showVerbose("[S] %s\n",lbuf);
-    if (n >= 5)
+    /*
+    ** RFC 5321: reply code (3 digits), then "-" (more lines follow) or
+    ** " " or the end of the line, then an optional text. A reply like
+    ** "250" without text is valid (was treated as an error before).
+    */
+    if (isdigit((unsigned char) lbuf[0]) &&
+        isdigit((unsigned char) lbuf[1]) &&
+        isdigit((unsigned char) lbuf[2]) &&
+        (n == 3 || lbuf[3] == ' ' || lbuf[3] == A_DASH))
     {
         memset(tbuf,0,sizeof(tbuf));
         memcpy(tbuf,lbuf,3);
         smtp_code=atoi(tbuf);
 
-        smtp_sep=lbuf[3];
+        smtp_sep=(n > 3) ? lbuf[3] : A_SPACE;
 
-        (void) snprintf(smtp_line,sizeof(smtp_line)-1,"%s",lbuf + 4);
+        (void) snprintf(smtp_line,sizeof(smtp_line)-1,"%s",
+                        (n > 4) ? lbuf + 4 : "");
         rc=0;
-/*
-        (void) fprintf(stderr," Line: \"%s\"\n",lbuf);
-        (void) fprintf(stderr," Code: \"%d\"\n",smtp_code);
-        (void) fprintf(stderr," Sep: '%c'\n",smtp_sep);
-        (void) fprintf(stderr," line: \"%s\"\n",smtp_line);
-*/
     }
     else
     {
@@ -158,12 +206,37 @@ int read_smtp_line(void)
 }
 
 /*
-** Send STARTTLS and do the TLS handshake (with certificate check). On success
-** all server capabilities learned so far are discarded, the caller must send
-** EHLO again (RFC 3207, section 4.2).
+** Read a complete (possibly multi-line) SMTP reply. smtp_code and
+** smtp_line hold the values of the last line.
 ** returns 0 on success, -1 on failure
 */
-int smtp_start_tls(SOCKET sfd,const char *host)
+static int read_smtp_reply(void)
+{
+    int
+        rc,
+        lcnt = 0;
+
+    rc = read_smtp_line();
+    while (rc == 0 && smtp_sep == A_DASH)
+    {
+        if (++lcnt >= 100)
+        {
+            errorMsg("Too many lines in SMTP reply");
+            return(-1);
+        }
+        rc = read_smtp_line();
+    }
+    smtp_sep = A_SPACE;
+    return(rc);
+}
+
+/*
+** Send STARTTLS and do the TLS handshake. On success all server
+** capabilities learned so far are discarded, the caller must send EHLO
+** again (RFC 3207).
+** returns 0 on success, -1 on failure
+*/
+static int smtp_start_tls(SOCKET sfd,const char *host)
 {
     int
         rc=(-1);
@@ -171,16 +244,17 @@ int smtp_start_tls(SOCKET sfd,const char *host)
     (void) snprintf(buf,sizeof(buf)-1,"%s\r\n","STARTTLS");
     showVerbose("[C] %s",buf);
     msock_puts(buf);
-    rc=read_smtp_line();
+    rc=read_smtp_reply();
     if (rc != 0 || smtp_code != 220)
     {
         errorMsg("STARTTLS rejected by server: '%d %s'",smtp_code,smtp_line);
+        set_exit_code(MS_EXIT_TLS);
         return(-1);
     }
     rc=tls_handshake(sfd,host);
     if (rc == 0)
     {
-        clear_server_caps();
+        clear_server_caps(); /* RFC 3207 */
     }
     return(rc);
 }
@@ -201,7 +275,9 @@ static int say_helo(char *helo_domain)
     rc=read_smtp_line();
     if (smtp_code != 250)
     {
-        errorMsg("%s failed", s_esmtp ? "EHLO" : "HELO");
+        /* the caller reports the error (it may fall back to HELO first) */
+        showVerbose("%s failed: '%d %s'\n", s_esmtp ? "EHLO" : "HELO",
+                    smtp_code, smtp_line);
         return(-1);
     }
     /* read all the capabilities if separator is - */
@@ -229,14 +305,14 @@ static int say_helo(char *helo_domain)
 static int smtp_MAIL_FROM(char *from)
 {
     memset(buf,0,sizeof(buf));
-    (void) snprintf(buf,sizeof(buf)-1,"MAIL FROM: <%s>\r\n",from);
+    (void) snprintf(buf,sizeof(buf)-1,"MAIL FROM:<%s>\r\n",from); /* RFC 5321: no space after ':' */
     showVerbose("[C] %s",buf);
 
     msock_puts(buf);
-    read_smtp_line();
-    if (smtp_code != 250)
+    if (read_smtp_reply() != 0 || smtp_code != 250)
     {
         errorMsg("MAIL FROM failed: '%d %s'",smtp_code,smtp_line);
+        set_exit_code(MS_EXIT_REJECTED);
         return(-1);
     }
     return(0);
@@ -247,7 +323,7 @@ static int smtp_QUIT(void)
 {
     showVerbose("[C] QUIT\r\n");
     msock_puts("QUIT\r\n");
-    read_smtp_line();
+    (void) read_smtp_reply();
     /*
     ** google does not seem to write anything back in response to QUIT
     ** command. I'll ignore it anyway
@@ -260,7 +336,7 @@ static int smtp_QUIT(void)
 static int smtp_RSET()
 {
     msock_puts("RSET\r\n");
-    return(read_smtp_line());
+    return(read_smtp_reply());
 }
 
 
@@ -297,27 +373,34 @@ static int smtp_RCPT_TO(void)
         {
             /* MS Exchange has it */
             showVerbose("NOTIFY_RCPT=%s\n",x);
-            (void) snprintf(buf,sizeof(buf)-1,"RCPT TO: %s %s\r\n",
+            (void) snprintf(buf,sizeof(buf)-1,"RCPT TO:<%s> %s\r\n", /* <> also with NOTIFY_RCPT */
                             a->address,x);
         }
         else
         {
-            (void) snprintf(buf,sizeof(buf)-1,"RCPT TO: <%s>\r\n",a->address);
+            (void) snprintf(buf,sizeof(buf)-1,"RCPT TO:<%s>\r\n",a->address); /* RFC 5321: no space after ':' */
         }
 
         showVerbose("[C] %s",buf);
         
         msock_puts(buf);
-        rc=read_smtp_line();
-        if (rc == 0)
+        rc=read_smtp_reply();
+        if (rc != 0)
         {
-            if (smtp_code != 250)
-            {
-                errorMsg("RCPT TO: <%s> failed '%d:%s'\n",
-                        a->address,smtp_code,smtp_line);
-                smtp_RSET();
-                return(-1);
-            }
+            /* was ignored before: mail was "sent" without this recipient */
+            errorMsg("RCPT TO:<%s> failed: no valid reply from server",
+                    a->address);
+            set_exit_code(MS_EXIT_REJECTED);
+            return(-1);
+        }
+        /* 251 = user not local, will forward (RFC 5321) */
+        if (smtp_code != 250 && smtp_code != 251)
+        {
+            errorMsg("RCPT TO:<%s> failed '%d:%s'\n",
+                    a->address,smtp_code,smtp_line);
+            set_exit_code(MS_EXIT_REJECTED);
+            smtp_RSET();
+            return(-1);
         }
     }
     return (0);
@@ -333,13 +416,14 @@ static int smtp_DATA(void)
     msock_puts("DATA\r\n");
     showVerbose("[C] DATA\r\n");
 
-    rc=read_smtp_line();
+    rc=read_smtp_reply();
     if (rc != 0 || smtp_code != 354)
     {
         errorMsg("DATA failed: '%d %s'\n",smtp_code,smtp_line);
+        set_exit_code(MS_EXIT_REJECTED);
         return(-1);
     }
-    /* until the end of the mail: dot-stuffing and CRLF line endings */
+    /* until end of mail: dot-stuffing and CRLF line endings */
     msock_set_data_mode(1);
     return(0);
 }
@@ -362,11 +446,11 @@ int smtpEom(int sfd)
     ** we want to see smtp code 250 now
     ** if mail is too big, it can mail with 552 message too large
     */
-    rc = read_smtp_line();
-    if (smtp_code != 250)
+    rc = read_smtp_reply();
+    if (rc != 0 || smtp_code != 250)
     {
-        read_smtp_multi_lines();
-        errorMsg("Expected smtp code 250, got %d\n",smtp_code);
+        errorMsg("Mail not accepted by server: '%d %s'",smtp_code,smtp_line);
+        set_exit_code(MS_EXIT_REJECTED);
         rc = (-1);
     }
 
@@ -516,7 +600,7 @@ int process_oneline_messages(const char *boundary)
         (void) snprintf(buf, bufsz, "\r\n--%s\r\n",boundary);
         write_to_socket(buf);
 
-        if (strcmp(a->charset,"none") != 0)
+        if (a->charset && strcmp(a->charset,"none") != 0)
         {
             (void) snprintf(buf, bufsz, "Content-Type: %s; charset=%s\r\n",
                 a->mime_type,
@@ -583,6 +667,9 @@ int include_msg_body(void)
     Attachment
         *a;
 
+    char
+        *mime_type;
+
     msg_body_attachment_head = get_msg_body_attachment_list();
     if (msg_body_attachment_head == NULL)
     {
@@ -592,18 +679,27 @@ int include_msg_body(void)
     l = msg_body_attachment_head;
     a = (Attachment *) l->data;
 
+    /*
+    ** -mime-type may have been given after -msg-body, so take the final
+    ** value now. Default is text/plain (was "(null)" before).
+    */
+    /* default text/plain instead of "(null)" */
+    mime_type = a->mime_type;
+    if (mime_type == NULL)
+        mime_type = (*g_mime_type != '\0') ? g_mime_type : "text/plain";
+
     (void) snprintf(buf,bufsz,"MIME-Version: 1.0\r\n");
     write_to_socket(buf);
 
-    if (strcmp(a->charset,"none") != 0)
+    if (a->charset && strcmp(a->charset,"none") != 0)
     {
         (void) snprintf(buf,bufsz,"Content-Type: %s; charset=%s\r\n\r\n",
-                a->mime_type,
+                mime_type,
                 a->charset);
     }
     else
     {
-        (void) snprintf(buf,bufsz,"Content-Type: %s\r\n\r\n",a->mime_type);
+        (void) snprintf(buf,bufsz,"Content-Type: %s\r\n\r\n",mime_type);
     }
     write_to_socket(buf);
 
@@ -677,10 +773,10 @@ static Attachment *get_encoded_attachment(Attachment *a)
             return(NULL);
         }
         tempfile_opened = 1;
-        showVerbose("%s (%d) - MIME temp file: %s created successfully, FILE pointer=%x\n",
+        showVerbose("%s (%d) - MIME temp file: %s created successfully, FILE pointer=%p\n",
                 MFL,
                 a->mime_tmpfile,
-                tfp_write);
+                (void *) tfp_write);
 
         /* open the file to attach */
         fp_read = fopen(a->file_path,"rb");
@@ -693,9 +789,9 @@ static Attachment *get_encoded_attachment(Attachment *a)
             goto ExitProcessing;
         }
 
-        showVerbose("%s (%d) - Writing Content to FILE pointer: %x\n",
+        showVerbose("%s (%d) - Writing Content to FILE pointer: %p\n",
                 MFL,
-                tfp_write);
+                (void *) tfp_write);
         /* write base64 content to tmp file */
         mutilsBase64Encode(fp_read,tfp_write);
         (void) fclose(fp_read);
@@ -928,15 +1024,31 @@ int print_content_type_header(const char *boundary)
     return(0);
 }
 
+/*
+** Embedded images (-embed-image): an HTML part with <img src="cid:..">
+** followed by the images, inside a multipart/related container:
+**
+**   without other parts: the mail itself is multipart/related
+**                        (see print_content_type_header)
+**   with -attach / -M:   multipart/mixed
+**                          +- multipart/related
+**                          |    +- text/html
+**                          |    +- image ...
+**                          +- other parts
+**
+** Before, two Content-Type headers were written for one part, the
+** related container was closed before the images and the boundaries
+** were not quoted, which produced broken mails.
+*/
 int process_embeded_images(const char *boundary)
 {
     char
-        *ib,
-        *b,
         related[17],
         cid[17],
-        tbuf[24],
-        alternative[17];
+        tbuf[24];
+
+    const char
+        *b;
 
     Attachment
         *a;
@@ -949,6 +1061,7 @@ int process_embeded_images(const char *boundary)
 
     int
         rc,
+        nested,
         ic = 1;
 
     oneline_attachment_list = get_oneline_attachment_list();
@@ -959,61 +1072,40 @@ int process_embeded_images(const char *boundary)
     {
         return(0);
     }
-    memset(related, 0, sizeof(related));
-    memset(alternative, 0, sizeof(alternative));
 
-    mutilsGenerateMIMEBoundary(related,sizeof(related));
-    mutilsGenerateMIMEBoundary(alternative,sizeof(alternative));
-    b = boundary;
-    ib = boundary;
-
-    (void) snprintf(buf, bufsz, "\r\n--%s\r\n",boundary);
-    write_to_socket(buf);
-
-    if (attachment_list || oneline_attachment_list)
+    nested = (attachment_list || oneline_attachment_list) ? 1 : 0;
+    if (nested)
     {
+        memset(related, 0, sizeof(related));
+        mutilsGenerateMIMEBoundary(related,sizeof(related));
         b = related;
-        ib = b;
-        (void) snprintf(buf, bufsz, "Content-Type: multipart/related; boundary=%s\r\n",b);
-        write_to_socket(buf);
-
-        (void) snprintf(buf, bufsz, "Content-Type: multipart/alternative; boundary=%s\r\n\r\n",
-                alternative);
-        write_to_socket(buf);
-
-        (void) snprintf(buf, bufsz, "\r\n--%s\r\n",b);
+        (void) snprintf(buf, bufsz,
+                "\r\n--%s\r\nContent-Type: multipart/related; boundary=\"%s\"\r\n",
+                boundary, related);
         write_to_socket(buf);
     }
     else
     {
-        ib = alternative;
-        (void) snprintf(buf, bufsz, "Content-Type: multipart/alternative; boundary=%s\r\n\r\n",
-                alternative);
-        write_to_socket(buf);
-
-        (void) snprintf(buf, bufsz, "\r\n--%s\r\n",alternative);
-        write_to_socket(buf);
+        b = boundary;
     }
 
-    write_to_socket("Content-Type: text/html; charset=ISO-8859-1\r\n\r\n");
+    (void) snprintf(buf, bufsz,
+            "\r\n--%s\r\nContent-Type: text/html; charset=us-ascii\r\n\r\n",b);
+    write_to_socket(buf);
 
     /* write the img tags with cid */
-    embed_image_list = get_embed_image_attachment_list();
     for (il = embed_image_list; il; il = il->next)
     {
         a = (Attachment *) il->data;
         mutilsGenerateMIMEBoundary(cid,sizeof(cid));
         (void) snprintf(tbuf,sizeof(tbuf)-1,"ii%d_%s",ic,cid);
         a->content_id = xStrdup(tbuf);
-        (void) snprintf(buf, bufsz, "<img src=\"cid:%s\" alt=\"inline image %d\"><br>\n",
+        (void) snprintf(buf, bufsz, "<img src=\"cid:%s\" alt=\"inline image %d\"><br>\r\n",
                 tbuf,
                 ic);
         write_to_socket(buf);
         ic++;
     }
-    write_to_socket("\r\n");
-    (void) snprintf(buf, bufsz, "\r\n--%s--\r\n",ib); 
-    write_to_socket(buf);
 
     for (il = embed_image_list; il; il = il->next)
     {
@@ -1023,8 +1115,13 @@ int process_embeded_images(const char *boundary)
         rc = send_attachment(a,b);
         RETURN_IF_NOT_ZERO(rc);
     }
-    (void) snprintf(buf, bufsz, "\r\n--%s--\r\n",b);
-    write_to_socket(buf);
+
+    /* close the related container; the outer one is closed by the caller */
+    if (nested)
+    {
+        (void) snprintf(buf, bufsz, "\r\n--%s--\r\n",related);
+        write_to_socket(buf);
+    }
     return(0);
 }
 
@@ -1263,7 +1360,7 @@ static int smtpMail(int sfd,char *to,char *cc,char *bcc,char *from,char *rrr,cha
         ** room for the appended "\r\n" and the terminating NUL (the old code
         ** overflowed mbuf by one byte for lines of 1022 or more chars).
         */
-        while ((break_out == 0) && fgets(mbuf,sizeof(mbuf)-2,stdin))
+        while ((break_out == 0) && fgets(mbuf,1022,stdin))
         {
             int
                 len,
@@ -1278,10 +1375,7 @@ static int smtpMail(int sfd,char *to,char *cc,char *bcc,char *from,char *rrr,cha
                     mbuf[--len]='\0';
             }
 
-            /*
-            ** only a line consisting of a single '.' ends the input (before,
-            ** any line starting with '.' silently truncated the message)
-            */
+            /* a line consisting of a single '.' ends the input */
             if (newline_before && strcmp(mbuf,".") == 0)
             {
                 break;
@@ -1289,7 +1383,12 @@ static int smtpMail(int sfd,char *to,char *cc,char *bcc,char *from,char *rrr,cha
 
             /* vinicio qmail fix: always terminate with CRLF */
             (void) strcat(mbuf,"\r\n");
-            msock_puts(mbuf);
+            if (msock_puts(mbuf) < 0)
+            {
+                errorMsg("Could not write message body to server");
+                set_exit_code(MS_EXIT_CONNLOST);
+                return(-1);
+            }
             showVerbose("[C] %s",mbuf);
 
             newline_before=had_newline;
@@ -1322,6 +1421,7 @@ static int read_greetings(void)
     {
         read_smtp_multi_lines();
         errorMsg("Expected smtp code 220, got %d\n",smtp_code);
+        set_exit_code(MS_EXIT_REJECTED);
         rc=(-1);
         goto cleanup;
     }
@@ -1462,11 +1562,12 @@ int send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
 
     if (g_do_ssl) /* smtp.gmail:465 supports it for example */
     {
-        /* never fall back to plain text if the TLS handshake fails */
+        /* abort if the TLS handshake fails (was ignored) */
         rc=turn_on_raw_ssl(sfd,smtp_server);
         if (rc != 0)
         {
             errorMsg("Could not establish TLS connection (-ssl), aborting");
+            set_exit_code(MS_EXIT_TLS);
             rc=(-1);
             goto cleanup;
         }
@@ -1482,22 +1583,44 @@ int send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
         s_esmtp=1;
 
     /* say HELO/EHLO */
+    /* result is checked now (was ignored) */
     rc=say_helo(helo_domain);
+    /*
+    ** fall back to HELO only if the server answered with an error
+    ** code; after a timeout/lost connection (smtp_code -1) it is pointless
+    */
+    if (rc != 0 && s_esmtp && !g_do_starttls && smtp_code >= 500)
+    {
+        /* very old servers do not know EHLO: try HELO (RFC 5321 3.2) */
+        showVerbose("EHLO failed, trying HELO\n");
+        s_esmtp=0;
+        rc=say_helo(helo_domain);
+    }
+    if (rc != 0)
+    {
+        if (smtp_code < 0)  /* no reply: not a rejection */
+            errorMsg("No reply to %s", s_esmtp ? "EHLO" : "HELO");
+        else
+            errorMsg("%s rejected by server: '%d %s'",
+                     s_esmtp ? "EHLO" : "HELO",smtp_code,smtp_line);
+        set_exit_code(MS_EXIT_REJECTED);
+        rc=(-1);
+        goto cleanup;
+    }
 
     /*
     ** -starttls is mandatory: if the server does not offer STARTTLS or the
     ** TLS handshake fails, we must NOT continue unencrypted, otherwise the
-    ** credentials and the mail would be sent in clear text (downgrade attack,
-    ** e.g. a man-in-the-middle removing "STARTTLS" from the EHLO response).
+    ** credentials would be sent in clear text (downgrade attack).
     */
     if (g_do_starttls)
     {
-        if (rc != 0 ||
-            (check_server_cap("STARTTLS") == NULL &&
-             check_server_cap("TLS") == NULL))
+        if (check_server_cap("STARTTLS") == NULL &&
+            check_server_cap("TLS") == NULL)
         {
             errorMsg("Server does not offer STARTTLS. Refusing to continue "
                      "unencrypted (-starttls was requested)");
+            set_exit_code(MS_EXIT_TLS);
             rc=(-1);
             goto cleanup;
         }
@@ -1505,6 +1628,7 @@ int send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
         if (rc != 0)
         {
             errorMsg("STARTTLS failed. Refusing to continue unencrypted");
+            set_exit_code(MS_EXIT_TLS);
             rc=(-1);
             goto cleanup;
         }
@@ -1513,6 +1637,7 @@ int send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
         if (rc != 0)
         {
             errorMsg("EHLO after STARTTLS failed");
+            set_exit_code(MS_EXIT_REJECTED);
             rc=(-1);
             goto cleanup;
         }
@@ -1521,6 +1646,20 @@ int send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
     if (g_do_auth || g_auth_cram_md5 || g_auth_login || g_auth_plain)
     {
         auth=check_server_cap("AUTH");
+        if (!auth)
+        {
+            /*
+            ** Authentication was requested but is not possible. Sending
+            ** unauthenticated anyway (as before) hides the problem.
+            */
+            errorMsg("Authentication requested, but the server does not "
+                     "offer AUTH%s",
+                     (g_do_ssl || g_do_starttls) ? "" :
+                     " (many servers offer AUTH only after -starttls)");
+            set_exit_code(MS_EXIT_AUTH);
+            rc=(-1);
+            goto cleanup;
+        }
     }
     if (!auth)
         goto MailFrom;
@@ -1557,12 +1696,13 @@ int send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
         showVerbose("[C] %s",buf);
         msock_puts(buf);
 
-        read_smtp_line();
+        (void) read_smtp_reply();
         if (smtp_code != 334)
         {
             errorMsg("AUTH CRAM-MD5 failed: '%d %s'",
                     smtp_code,
                     smtp_line);
+            set_exit_code(MS_EXIT_AUTH);
             rc=(-1);
             goto cleanup;
         }
@@ -1570,29 +1710,29 @@ int send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
         if (cmd5 == NULL)
         {
             errorMsg("Could not encode CRAM-MD5");
+            set_exit_code(MS_EXIT_AUTH);
             rc = (-1);
             goto cleanup;
         }
         memset(buf,0,sizeof(buf));
         (void) snprintf(buf,sizeof(buf)-1,"%s\r\n",cmd5);
-        showVerbose("[C] <CRAM-MD5 response hidden>\r\n");
+        showVerbose("[C] <CRAM-MD5 response hidden>\r\n"); /* no credentials in logs */
         msock_puts(buf);
-        read_smtp_line();
+        free(cmd5);
+        cmd5 = NULL;
+        (void) read_smtp_reply();
         if (smtp_code != 235)
         {
             errorMsg("AUTH CRAM-MD5 failed: '%d %s'",
                     smtp_code,
                     smtp_line);
+            set_exit_code(MS_EXIT_AUTH);
             rc=(-1);
             goto cleanup;
         }
 
         showVerbose("%s Authentication succeeded\n",mech);
         authenticated++;
-        if (cmd5)
-        {
-            (void) free((char *) cmd5);
-        }
     }
     else
     {
@@ -1614,12 +1754,13 @@ int send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
         showVerbose("[C] %s",buf);
         msock_puts(buf);
 
-        read_smtp_line();
+        (void) read_smtp_reply();
         if (smtp_code != 334)
         {
             errorMsg("AUTH LOGIN failed: '%d %s'",
                     smtp_code,
                     smtp_line);
+            set_exit_code(MS_EXIT_AUTH);
             rc=(-1);
             goto cleanup;
         }
@@ -1631,20 +1772,24 @@ int send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
         if (b64 == NULL)
         {
             errorMsg("Could not base64 encode user: %s",g_username);
+            set_exit_code(MS_EXIT_AUTH);
             rc=(-1);
             goto cleanup;
         }
 
         memset(buf,0,sizeof(buf));
         (void) snprintf(buf,sizeof(buf)-1,"%s\r\n",b64);
-        showVerbose("[C] %s",buf);
+        free(b64);
+        b64 = NULL;
+        showVerbose("[C] <credentials hidden>\r\n"); /* no credentials in logs */
         msock_puts(buf);
-        read_smtp_line();
+        (void) read_smtp_reply();
         if (smtp_code != 334)
         {
             errorMsg("AUTH LOGIN failed: '%d %s'",
                     smtp_code,
                     smtp_line);
+            set_exit_code(MS_EXIT_AUTH);
             rc=(-1);
             goto cleanup;
         }
@@ -1657,21 +1802,25 @@ int send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
         if (b64 == NULL)
         {
             errorMsg("Could not base64 encode passworf of user: %s",g_username);
+            set_exit_code(MS_EXIT_AUTH);
             rc=(-1);
             goto cleanup;
         }
 
         memset(buf,0,sizeof(buf));
         (void) snprintf(buf,sizeof(buf)-1,"%s\r\n",b64);
-        showVerbose("[C] <password hidden>\r\n");
+        free(b64);
+        b64 = NULL;
+        showVerbose("[C] <credentials hidden>\r\n"); /* no credentials in logs */
         msock_puts(buf);
 
-        read_smtp_line();
+        (void) read_smtp_reply();
         if (smtp_code != 235)
         {
             errorMsg("AUTH LOGIN failed: '%d %s'",
                     smtp_code,
                     smtp_line);
+            set_exit_code(MS_EXIT_AUTH);
             rc=(-1);
             goto cleanup;
         }
@@ -1723,21 +1872,25 @@ int send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
         if (b64 == NULL)
         {
             errorMsg("Could not base64 for AUTH-PLAIN for user: %s",g_username);
+            set_exit_code(MS_EXIT_AUTH);
             rc=(-1);
             goto cleanup;
         }
 
         (void) snprintf(buf,sizeof(buf)-1,"AUTH PLAIN %s\r\n",(char *) b64);
+        free(b64);
+        b64 = NULL;
 
-        showVerbose("[C] AUTH PLAIN <credentials hidden>\r\n");
+        showVerbose("[C] AUTH PLAIN <credentials hidden>\r\n"); /* no credentials in logs */
         msock_puts(buf);
 
-        read_smtp_line();
+        (void) read_smtp_reply();
         if (smtp_code != 235)
         {
             errorMsg("AUTH PLAIN failed: '%d %s'",
                     smtp_code,
                     smtp_line);
+            set_exit_code(MS_EXIT_AUTH);
             rc=(-1);
             goto cleanup;
         }
@@ -1753,7 +1906,11 @@ int send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
     if (authenticated)
         goto MailFrom;
 
-    if (auth && !g_quiet)
+    /*
+    ** No mechanism worked. Before, with -q the mail was sent without
+    ** authentication; now this is always an error.
+    */
+    if (!g_quiet)
     {
         if (!g_auth_cram_md5)
         {
@@ -1780,13 +1937,12 @@ int send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
 " * Server supports AUTH PLAIN.\n");
             }
         }
-        if (!authenticated)
-        {
-            (void) fprintf(stderr,
-" Use -auth or specify a mechanism that server supports. exiting.\n");
-            exit_error();
-        }
     }
+    errorMsg("No usable authentication mechanism. Use -auth or specify "
+             "a mechanism that the server supports");
+    set_exit_code(MS_EXIT_AUTH);
+            rc=(-1);
+    goto cleanup;
 
 MailFrom:
     if (return_path_addr)
@@ -1805,10 +1961,26 @@ MailFrom:
         goto cleanup;
 
     rc=smtpMail(sfd,to,cc,bcc,from,rrr,rt,sub,attach_file,txt_msg_file,the_msg,is_mime,add_dateh);
-    RETURN_IF_NOT_ZERO(rc);
+    if (rc != 0)
+        goto cleanup;
+
+    /* a broken connection was reported as success before */
+    if (msock_write_failed())
+    {
+        errorMsg("Connection to the server failed while sending the mail");
+        set_exit_code(MS_EXIT_CONNLOST);
+        rc=(-1);
+        goto cleanup;
+    }
 
     rc=smtpEom(sfd);
-    RETURN_IF_NOT_ZERO(rc);
+    if (rc != 0 || msock_write_failed())
+    {
+        if (msock_write_failed())
+            set_exit_code(MS_EXIT_CONNLOST);
+        rc=(-1);
+        goto cleanup;
+    }
     smtp_QUIT();
 
 cleanup:
@@ -1836,14 +2008,12 @@ int show_smtp_info(char *smtp_server,int port,char *domain)
         goto ExitProcessing;
     }
 
-#ifdef HAVE_OPENSSL
     if (g_do_ssl)
     {
-        rc=tls_handshake(fd,smtp_server);
+        rc=tls_handshake(fd,smtp_server); /* verified TLS, SNI */
         if (rc != 0)
             goto ExitProcessing;
     }
-#endif /* HAVE_OPENSSL */
 
     /* read greeting */
     rc=read_greetings();
@@ -1860,7 +2030,7 @@ int show_smtp_info(char *smtp_server,int port,char *domain)
     if (check_server_cap("STARTTLS") ||
         check_server_cap("TLS"))
     {
-        rc=smtp_start_tls(fd,smtp_server);
+        rc=smtp_start_tls(fd,smtp_server); /* host name for verification */
         if (rc == 0)
             say_helo(domain);
         else

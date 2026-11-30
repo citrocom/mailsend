@@ -256,8 +256,10 @@ void exit_ok(void)
 
 void exit_error(void)
 {
+    int
+        code = g_exit_code ? g_exit_code : MS_EXIT_USAGE;
     close_log();
-    exit(1);
+    exit(code);
 }
 
 
@@ -290,6 +292,7 @@ Address *newAddress(void)
     if (a == (Address *) NULL)
     {
         (void) fprintf(stderr," newAddress() malloc failed\n");
+        return((Address *) NULL);
     }
     memset(a,0,sizeof(Address));
 
@@ -353,7 +356,15 @@ again:
     }
 
 	s = fgets(buf,buflen,stdin);
-    if (s == NULL || *buf == '\0' || *buf == '\n')
+    if (s == NULL)
+    {
+        /* EOF or read error: asking again would loop forever */
+        if (isInConsole(_fileno(stdin)))
+            (void) fprintf(stdout,"\n");
+        return (NULL);
+    }
+    if (*buf == '\0' || *buf == '\n' ||
+        (buf[0] == '\r' && buf[1] == '\n'))
     {
         if (ask == EMPTY_NOT_OK)
             goto again;
@@ -459,6 +470,7 @@ int initialize_openssl(char *cipher)
     if (ssl_ctx == NULL)
     {
         errorMsg("Could not create SSL context\n");
+        set_exit_code(MS_EXIT_TLS);
         return(-1);
     }
     if (cipher)
@@ -466,7 +478,8 @@ int initialize_openssl(char *cipher)
         if (!SSL_CTX_set_cipher_list(ssl_ctx,cipher))
         {
             errorMsg("Could not set cipher list %s\n",cipher);
-            return(-1);
+            set_exit_code(MS_EXIT_TLS);
+        return(-1);
         }
     }
 
@@ -480,7 +493,8 @@ int initialize_openssl(char *cipher)
                 errorMsg("Could not load CA certificates from file: %s",
                          g_cafile);
                 ERR_print_errors_fp(stderr);
-                return(-1);
+                set_exit_code(MS_EXIT_TLS);
+        return(-1);
             }
             showVerbose("Using CA certificates from: %s\n",g_cafile);
         }
@@ -492,7 +506,8 @@ int initialize_openssl(char *cipher)
                 errorMsg("Could not load the Windows certificate store. "
                          "Use -cafile <file.pem>");
                 ERR_print_errors_fp(stderr);
-                return(-1);
+                set_exit_code(MS_EXIT_TLS);
+        return(-1);
             }
             showVerbose("Using the Windows certificate store for verification\n");
 #endif
@@ -510,6 +525,7 @@ int initialize_openssl(char *cipher)
     if (ssl == NULL)
     {
         errorMsg("SSL_new() failed\n");
+        set_exit_code(MS_EXIT_TLS);
         return(-1);
     }
     /* set ssl to msock's static */
@@ -520,9 +536,9 @@ int initialize_openssl(char *cipher)
 }
 
 /*
-** Perform the TLS handshake on an already connected socket (used for -ssl
-** as well as for STARTTLS). Sends SNI and, if verification is on, checks the
-** host name / IP address in the server certificate.
+** Perform the TLS handshake on an already connected socket (used for
+** -ssl as well as for STARTTLS). Sets SNI and, if verification is on,
+** the expected host name / IP address of the server certificate.
 **
 ** returns 0 on success, -1 on failure
 */
@@ -541,11 +557,13 @@ int tls_handshake(SOCKET sfd,const char *host)
     if (ssl == NULL)
     {
         errorMsg("TLS is not initialized");
+        set_exit_code(MS_EXIT_TLS);
         return(-1);
     }
     if (!SSL_set_fd(ssl,(int) sfd))
     {
         errorMsg("Failed to attach socket to TLS");
+        set_exit_code(MS_EXIT_TLS);
         return(-1);
     }
 
@@ -565,16 +583,18 @@ int tls_handshake(SOCKET sfd,const char *host)
 #endif
                 {
                     errorMsg("Could not set expected host name %s",host);
-                    return(-1);
+                    set_exit_code(MS_EXIT_TLS);
+        return(-1);
                 }
             }
         }
         else
         {
+            /* only needed to decide whether SNI makes sense */
             is_ip = (strspn(host,"0123456789.") == strlen(host) ||
                      strchr(host,':') != NULL);
         }
-        /* SNI: only for host names, not for IP addresses (RFC 6066) */
+        /* SNI: only for host names, not for IP addresses */
         if (!is_ip)
         {
             (void) SSL_set_tlsext_host_name(ssl,host);
@@ -600,6 +620,7 @@ int tls_handshake(SOCKET sfd,const char *host)
             errorMsg("TLS handshake failed");
             ERR_print_errors_fp(stderr);
         }
+        set_exit_code(MS_EXIT_TLS);
         return(-1);
     }
     if (!g_tls_verify)
@@ -612,7 +633,8 @@ int tls_handshake(SOCKET sfd,const char *host)
     return(0);
 #else
     errorMsg("Not compiled with OpenSSL, TLS is not available");
-    return(-1);
+    set_exit_code(MS_EXIT_TLS);
+        return(-1);
 #endif /* HAVE_OPENSSL */
 }
 
@@ -955,27 +977,10 @@ char *encode_cram_md5(char *challenge,char *user,char *secret)
         data_len;
 
     unsigned char
-        hmac_md5[16];
-
-#ifdef LIBRESSL_VERSION_NUMBER
-    HMAC_CTX
-        ctx;
-#else
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-    HMAC_CTX
-        ctx;
-#else
-    /* OpenSSL 1.1.x*/
-    HMAC_CTX
-        *ctx;
-#endif
-#endif
-
-    const EVP_MD
-        *md5=NULL;
+        hmac_md5[EVP_MAX_MD_SIZE];
 
     unsigned int
-        hmac_len;
+        hmac_len = 0;
 
     int
         i;
@@ -983,10 +988,6 @@ char *encode_cram_md5(char *challenge,char *user,char *secret)
     char
         *b64;
 
-    /*
-    unsigned long
-        b64len=0;
-    */
     char
         hex[33],
         buf[BUFSIZ];
@@ -996,7 +997,6 @@ char *encode_cram_md5(char *challenge,char *user,char *secret)
         return(NULL);
 
     showVerbose("Server Challenge: %s\n",challenge);
-    OpenSSL_add_all_digests();
 
     /* decode the challenge */
     data=mutils_decode_base64((unsigned char *) challenge,strlen(challenge),&data_len);
@@ -1005,31 +1005,23 @@ char *encode_cram_md5(char *challenge,char *user,char *secret)
         errorMsg("Could not base64 decode CRAM-MD5 challenge: %s",challenge);
         return(NULL);
     }
-    showVerbose("Challenge After decoding: %s\n",data);
+    /* the decoded data is not NUL terminated */
+    showVerbose("Challenge After decoding: %.*s\n",(int) data_len,data);
 
-    /* take HMAC-MD5 of the challenge*/
-
-#ifdef LIBRESSL_VERSION_NUMBER
-    md5=EVP_get_digestbyname("md5");
-    HMAC_CTX_init(&ctx);
-    HMAC_Init(&ctx,secret,strlen(secret),md5);
-    HMAC_Update(&ctx,data,data_len);
-    HMAC_Final(&ctx,hmac_md5,&hmac_len);
-#else
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-    md5=EVP_get_digestbyname("md5");
-    HMAC_CTX_init(&ctx);
-    HMAC_Init(&ctx,secret,strlen(secret),md5);
-    HMAC_Update(&ctx,data,data_len);
-    HMAC_Final(&ctx,hmac_md5,&hmac_len);
-#else
-    /* OpenSSL 1.1.x */
-    ctx = HMAC_CTX_new();
-    HMAC_Init_ex(ctx,secret,strlen(secret),EVP_md5(),NULL);
-    HMAC_Update(ctx,data,data_len);
-    HMAC_Final(ctx,hmac_md5,&hmac_len);
-#endif
-#endif /* LIBRESSL_VERSION_NUMBER */
+    /*
+    ** take HMAC-MD5 of the challenge. The one-shot HMAC() function exists
+    ** in all OpenSSL/LibreSSL versions and is not deprecated in OpenSSL 3
+    ** (unlike the HMAC_CTX_* / HMAC_Init/Update/Final API used before).
+    */
+    if (HMAC(EVP_md5(),secret,(int) strlen(secret),
+             data,(size_t) data_len,hmac_md5,&hmac_len) == NULL ||
+        hmac_len != 16)
+    {
+        free(data);
+        errorMsg("Could not calculate HMAC-MD5 for CRAM-MD5");
+        return(NULL);
+    }
+    free(data);
 
     /* convert the digest to hex */
     memset(hex,0,sizeof(hex));
@@ -1038,11 +1030,9 @@ char *encode_cram_md5(char *challenge,char *user,char *secret)
         (void) sprintf(hex+2*i,"%02x",hmac_md5[i]);
     }
 
+    /* do not log the response, it allows offline password guessing */
     (void) snprintf(buf,sizeof(buf)-1,"%s %s",user,hex);
-    /*
-    ** base64 encode "user hex_digest". Neither the digest nor the response is
-    ** logged: together with the challenge they allow offline password guessing.
-    */
+    /* base64 encode "user hex_digest" */
 #if 0
     b64=mutils_encode_base64((unsigned char *) buf,strlen(buf),&b64len);
     if (b64len <= 0)
@@ -1054,7 +1044,7 @@ char *encode_cram_md5(char *challenge,char *user,char *secret)
     b64 = mutils_encode_base64_noformat(buf,strlen(buf));
     if (b64 == NULL)
     {
-        errorMsg("Could not base64 encode the CRAM-MD5 response");
+        errorMsg("Could not base64 encode CRAM-MD5 response");
         return (NULL);
     }
 
@@ -1069,3 +1059,25 @@ char *encode_cram_md5(char *challenge,char *user,char *secret)
 }
 #endif /* HAVE_OPENSSL */
 
+
+
+/* NEW: remember the exit code of the first error (see MS_EXIT_* in mailsend.h) */
+void set_exit_code(int code)
+{
+    if (g_exit_code == MS_EXIT_OK)
+        g_exit_code = code;
+}
+
+/*
+** like set_exit_code(), with a short reason that is written
+** to the last line of the log ("Finished, exit code 2 (...)")
+*/
+void set_exit_code_reason(int code,const char *reason)
+{
+    if (g_exit_code == MS_EXIT_OK)
+    {
+        g_exit_code = code;
+        (void) snprintf(g_exit_reason,sizeof(g_exit_reason),"%s",
+                        reason ? reason : "");
+    }
+}

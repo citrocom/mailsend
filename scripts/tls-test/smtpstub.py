@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # usage: smtpstub.py PORT MODE CERT KEY OUT
-# MODE: plain | implicit (TLS from first byte) | starttls | nostarttls
+# MODE: plain | implicit (TLS from first byte) | starttls | nostarttls |
+#       rejectrcpt (like plain, but RCPT TO is rejected with 550)
 # Handles ONE connection and records every client line to OUT:
 #   "C| ..." command, "D| ..." DATA line; prefix "T:" when the line came over TLS
 import socket, ssl, sys
@@ -70,6 +71,8 @@ try:
             conn = ctx.wrap_socket(conn, server_side=True)
             tls = True
             f = conn.makefile("rwb")
+        elif u.startswith("RCPT") and mode == "rejectrcpt":
+            w("550 no such user")
         elif u.startswith("AUTH PLAIN"):
             w("235 ok")
         elif u.startswith("DATA"):

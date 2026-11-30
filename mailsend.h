@@ -74,9 +74,10 @@
 #define EXTERN
 #endif /* __MAIN__ */
 
-#ifdef WINNT
+/* _snprintf only for old MSVC (no C99 snprintf), see mutils.h */
+#if defined(WINNT) && defined(_MSC_VER) && _MSC_VER < 1900
 #define snprintf _snprintf
-#endif /* WINNT */
+#endif
 
 #define CFL __FILE__,__LINE__
 
@@ -97,6 +98,7 @@ do \
     { \
         (void) fprintf(stderr,"\nError: No user name specified for 'AUTH %s'\n",mech); \
         (void) fprintf(stderr,"       use the flag '-user username'\n\n");\
+        set_exit_code(MS_EXIT_AUTH);\
         rc=(-1);\
         goto cleanup; \
     }\
@@ -109,6 +111,7 @@ do \
     { \
         (void) fprintf(stderr,"\nError: No password specified for user %s for 'AUTH %s'\n",g_username,mech); \
         (void) fprintf(stderr,"       user '-pass password' or env var SMTP_USER_PASS\n\n");\
+        set_exit_code(MS_EXIT_AUTH);\
         rc=(-1);\
         goto cleanup; \
     }\
@@ -154,8 +157,6 @@ EXTERN int  g_read_timeout;
 EXTERN int  g_wait_for_cr;
 EXTERN int  g_do_ssl;
 EXTERN int  g_do_starttls;
-EXTERN int  g_tls_verify;                 /* 1: verify server certificate (default) */
-EXTERN char g_cafile[MUTILS_PATH_MAX];    /* optional CA bundle (PEM) */
 EXTERN int  g_quiet;
 EXTERN int  g_do_auth;
 EXTERN int  g_esmtp;
@@ -163,9 +164,9 @@ EXTERN int  g_auth_plain;
 EXTERN int  g_auth_cram_md5;
 EXTERN int  g_auth_login;
 EXTERN char g_charset[33];
-EXTERN char g_username[64];
-EXTERN char g_userpass[64];
-EXTERN char g_from_name[64];
+EXTERN char g_username[256];   /* was 64: longer values were cut silently */
+EXTERN char g_userpass[256];
+EXTERN char g_from_name[256];
 EXTERN char g_content_transfer_encoding[32];
 EXTERN FILE *g_log_fp;
 EXTERN char g_log_file[MUTILS_PATH_MAX];
@@ -178,6 +179,26 @@ EXTERN char g_content_disposition[32];
 EXTERN char g_content_id[64];
 EXTERN char g_mime_type[64];
 EXTERN int g_force;
+
+/*
+** Exit codes. Before, every error ended with 1.
+** The first error that is detected determines the code.
+*/
+#define MS_EXIT_OK          0   /* mail accepted by the server */
+#define MS_EXIT_USAGE       1   /* options, local files, other errors */
+#define MS_EXIT_CONNECT     2   /* could not connect: refused or other network
+                                   error (reason logged, DNS and
+                                   timeout have their own codes 7 and 8) */
+#define MS_EXIT_TLS         3   /* TLS handshake/certificate/STARTTLS */
+#define MS_EXIT_AUTH        4   /* authentication failed or not possible */
+#define MS_EXIT_REJECTED    5   /* rejected by the server */
+#define MS_EXIT_CONNLOST    6   /* connection lost / no reply (timeout) */
+#define MS_EXIT_DNS         7   /* host name could not be resolved */
+#define MS_EXIT_CONNTIMEOUT 8   /* connect timeout (-ct), no answer */
+EXTERN int g_exit_code;
+EXTERN char g_exit_reason[256];   /* reason of g_exit_code for the log */
+EXTERN int  g_tls_verify;                    /* 1: verify server certificate (default) */
+EXTERN char g_cafile[MUTILS_PATH_MAX];       /* optional CA bundle (PEM) for verification */
 
 
 typedef struct _Address
@@ -262,7 +283,6 @@ void        printAddressList(void);
 void        print_server_caps(void);
 void        print_one_lines(void);
 char        *check_server_cap(char *what);
-void        clear_server_caps(void);
 int         read_smtp_line(void);
 int         read_smtp_multi_lines(void);
 int         show_smtp_info(char *smtp_server,int port,char *domain);
@@ -315,7 +335,11 @@ int         rfc822_date(time_t when,char *datebuf,int bufsiz);
 void        openssl_init_init_SSLLibrary(void);
 int         do_tls(int sfd);
 int         initialize_openssl(char *cipher);
+/* ..new functions */
 int         tls_handshake(SOCKET sfd,const char *host);
+void        clear_server_caps(void);
+void        set_exit_code(int code);
+void        set_exit_code_reason(int code,const char *reason);
 char        *encode_cram_md5(char *challenge,char *user,char *pass);
 int         guess_file_type(char *path,unsigned int *flag);
 void        generate_encrypted_password(const char *plaintext);
