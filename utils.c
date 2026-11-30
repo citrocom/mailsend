@@ -340,6 +340,51 @@ int validateMusts(char *from,char *to,char *smtp_server,char *helo_domain)
     return (0);
 }
 
+#ifdef WINNT
+/*
+** Text typed at the Windows console arrives in the console input code page
+** (e.g. CP850), but mailsend declares its text as UTF-8. Convert it in
+** place. Only for real console input: redirected files and pipes are
+** passed unchanged (their encoding is unknown, UTF-8 is assumed).
+** returns 0 on success (or nothing to do), -1 if it could not be converted
+*/
+int console_input_to_utf8(char *buf,size_t bufsize)
+{
+    UINT
+        cp;
+    int
+        wn,
+        un;
+    wchar_t
+        *w;
+
+    if (buf == NULL || *buf == '\0' || bufsize == 0)
+        return(0);
+    if (!isInConsole(_fileno(stdin)))
+        return(0);
+    cp = GetConsoleCP();
+    if (cp == 0 || cp == CP_UTF8)
+        return(0);
+
+    wn = MultiByteToWideChar(cp,0,buf,-1,NULL,0);
+    if (wn <= 0)
+        return(-1);
+    w = (wchar_t *) malloc((size_t) wn * sizeof(wchar_t));
+    if (w == NULL)
+        return(-1);
+    (void) MultiByteToWideChar(cp,0,buf,-1,w,wn);
+    un = WideCharToMultiByte(CP_UTF8,0,w,-1,NULL,0,NULL,NULL);
+    if (un <= 0 || (size_t) un > bufsize)
+    {
+        free(w);
+        return(-1);
+    }
+    (void) WideCharToMultiByte(CP_UTF8,0,w,-1,buf,un,NULL,NULL);
+    free(w);
+    return(0);
+}
+#endif /* WINNT */
+
 char *askFor(char *buf,int buflen,char *label,int ask)
 {
 	char *s;
@@ -371,6 +416,9 @@ again:
     }
 
     mutilsChopNL(buf);
+#ifdef WINNT
+    (void) console_input_to_utf8(buf,(size_t) buflen);
+#endif /* WINNT */
 
     return (buf);
 }
@@ -1059,6 +1107,215 @@ char *encode_cram_md5(char *challenge,char *user,char *secret)
 }
 #endif /* HAVE_OPENSSL */
 
+
+/*
+** ---------------------------------------------------------------------
+** Header encoding for non-ASCII text (umlauts etc.)
+** ---------------------------------------------------------------------
+*/
+
+/* NEW: 1 if the string contains bytes that are not allowed raw in a header */
+int header_needs_encoding(const char *s)
+{
+    const unsigned char
+        *p;
+    if (s == NULL)
+        return(0);
+    for (p = (const unsigned char *) s; *p; p++)
+    {
+        if (*p >= 0x80 || (*p < 0x20 && *p != '\t'))
+            return(1);
+    }
+    return(0);
+}
+
+/* NEW: 1 if s is valid UTF-8 */
+int is_valid_utf8(const char *s)
+{
+    const unsigned char
+        *p = (const unsigned char *) s;
+    int
+        n,
+        i;
+    if (s == NULL)
+        return(0);
+    while (*p)
+    {
+        if (*p < 0x80)                   { p++; continue; }
+        else if (*p >= 0xC2 && *p <= 0xDF) n = 1;
+        else if (*p >= 0xE0 && *p <= 0xEF) n = 2;
+        else if (*p >= 0xF0 && *p <= 0xF4) n = 3;
+        else return(0);
+        for (i = 1; i <= n; i++)
+        {
+            if ((p[i] & 0xC0) != 0x80)
+                return(0);
+        }
+        p += n + 1;
+    }
+    return(1);
+}
+
+/*
+** RFC 2047 "B" encoding of a header text.
+** If the text is plain ASCII it is returned unchanged (as a copy).
+** Charset is UTF-8 if the input is valid UTF-8, ISO-8859-1 otherwise.
+** fold: 1 = separate encoded-words with CRLF SP (for header bodies like
+**       Subject), 0 = with a single space (for use inside a parameter).
+** Returns a malloc'ed string, NULL on error. Caller must free().
+*/
+char *rfc2047_encode(const char *in,int fold)
+{
+    const char
+        *charset,
+        *p;
+    char
+        *out,
+        *b64;
+    size_t
+        inlen,
+        outsize,
+        outlen = 0,
+        chunk;
+    int
+        utf8;
+
+    if (in == NULL)
+        return(NULL);
+    if (!header_needs_encoding(in))
+        return(strdup(in));
+
+    utf8 = is_valid_utf8(in);
+    charset = utf8 ? "UTF-8" : "ISO-8859-1";
+    inlen = strlen(in);
+    /*
+    ** one encoded-word per <= 45 input bytes (>= 42 bytes when a UTF-8
+    ** character is not split) -> at most inlen/40+1 words, each with
+    ** 60 base64 chars + "=?" charset "?B?" "?=" + separator (<= 3)
+    */
+    outsize = (inlen / 40 + 1) * (60 + strlen(charset) + 12) + 1;
+    out = (char *) malloc(outsize);
+    if (out == NULL)
+        return(NULL);
+    *out = '\0';
+
+    p = in;
+    while (*p)
+    {
+        /* max 45 bytes per encoded-word (=> 60 base64 chars, word <= 75) */
+        chunk = strlen(p);
+        if (chunk > 45)
+        {
+            chunk = 45;
+            /* never split a UTF-8 multi-byte character */
+            if (utf8)
+            {
+                while (chunk > 0 && (((unsigned char) p[chunk]) & 0xC0) == 0x80)
+                    chunk--;
+            }
+        }
+        b64 = mutils_encode_base64_noformat(p,(int) chunk);
+        if (b64 == NULL)
+        {
+            free(out);
+            return(NULL);
+        }
+        outlen += (size_t) snprintf(out + outlen, outsize - outlen,
+                                    "%s=?%s?B?%s?=",
+                                    (p == in) ? "" : (fold ? "\r\n " : " "),
+                                    charset, b64);
+        free(b64);
+        p += chunk;
+    }
+    return(out);
+}
+
+/*
+** RFC 2231 encoding of a parameter value: UTF-8''percent-encoded
+** Returns a malloc'ed string, NULL on error. Caller must free().
+*/
+char *rfc2231_encode(const char *in)
+{
+    static const char
+        hex[] = "0123456789ABCDEF",
+        attr_chars[] = "!#$&+-.^_`|~";
+    const unsigned char
+        *p;
+    char
+        *out,
+        *o;
+    const char
+        *charset;
+
+    if (in == NULL)
+        return(NULL);
+    charset = is_valid_utf8(in) ? "UTF-8" : "ISO-8859-1";
+    out = (char *) malloc(strlen(charset) + 2 + strlen(in) * 3 + 1);
+    if (out == NULL)
+        return(NULL);
+    o = out + sprintf(out,"%s''",charset);
+    for (p = (const unsigned char *) in; *p; p++)
+    {
+        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+            (*p >= '0' && *p <= '9') || (*p != '\0' && strchr(attr_chars,*p)))
+        {
+            *o++ = (char) *p;
+        }
+        else
+        {
+            *o++ = '%';
+            *o++ = hex[*p >> 4];
+            *o++ = hex[*p & 0x0F];
+        }
+    }
+    *o = '\0';
+    return(out);
+}
+
+/*
+** Return a quoted-string for an ASCII value: "..." with \ and " escaped.
+** Returns a malloc'ed string, NULL on error. Caller must free().
+*/
+char *quote_string(const char *in)
+{
+    const char
+        *p;
+    char
+        *out,
+        *o;
+    if (in == NULL)
+        return(NULL);
+    out = (char *) malloc(strlen(in) * 2 + 3);
+    if (out == NULL)
+        return(NULL);
+    o = out;
+    *o++ = '"';
+    for (p = in; *p; p++)
+    {
+        if (*p == '"' || *p == '\\')
+            *o++ = '\\';
+        *o++ = *p;
+    }
+    *o++ = '"';
+    *o = '\0';
+    return(out);
+}
+
+/*
+** Display name for From: - RFC 2047 encoded if it contains non-ASCII
+** characters, otherwise quoted if it contains RFC 5322 specials.
+** Returns a malloc'ed string, NULL on error. Caller must free().
+*/
+char *encode_display_name(const char *name)
+{
+    if (name == NULL)
+        return(NULL);
+    if (header_needs_encoding(name))
+        return(rfc2047_encode(name,0));
+    if (strpbrk(name,"()<>[]:;@\\,.\"") != NULL)
+        return(quote_string(name));
+    return(strdup(name));
+}
 
 
 /* NEW: remember the exit code of the first error (see MS_EXIT_* in mailsend.h) */

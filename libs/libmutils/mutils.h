@@ -55,6 +55,17 @@
 #define snprintf _snprintf
 #endif
 
+/*
+** On Windows the command line arguments are converted to UTF-8 (see
+** main.c). The C runtime's fopen() expects the ANSI code page, so file
+** names with umlauts etc. are opened through this wrapper, which converts
+** UTF-8 to UTF-16 and calls _wfopen(). Strings that are not valid UTF-8
+** (e.g. ANSI paths from getenv()) are passed to the normal fopen().
+*/
+#include <stdio.h>
+FILE *mutils_fopen_utf8(const char *path,const char *mode);
+#define fopen(p,m) mutils_fopen_utf8((p),(m))
+
 #endif
 
 #if HAVE_SYS_PARAM_H

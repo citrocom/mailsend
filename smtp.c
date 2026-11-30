@@ -838,6 +838,58 @@ ExitProcessing:
 }
 
 /*
+** Build a MIME parameter for a (file) name, e.g. '; filename="a b.pdf"'.
+** Non-ASCII names (umlauts) are written twice:
+**   param="=?UTF-8?B?...?="       RFC 2047 style, understood by Outlook etc.
+**   param*=UTF-8''%C3%A4...       RFC 2231, the standard (if with_2231)
+** Returns a malloc'ed string, NULL on error. Caller must free().
+*/
+static char *name_param(const char *param,const char *value,int with_2231)
+{
+    char
+        *v1 = NULL,
+        *v2 = NULL,
+        *q = NULL,
+        *out = NULL;
+    size_t
+        sz;
+
+    if (param == NULL || value == NULL)
+        return(NULL);
+
+    if (header_needs_encoding(value))
+    {
+        v1 = rfc2047_encode(value,0);
+        if (v1 == NULL)
+            return(NULL);
+        q = quote_string(v1);
+        if (with_2231)
+            v2 = rfc2231_encode(value);
+    }
+    else
+    {
+        q = quote_string(value);
+    }
+    if (q == NULL)
+        goto cleanup;
+
+    sz = strlen(param) * 2 + strlen(q) + (v2 ? strlen(v2) : 0) + 16;
+    out = (char *) malloc(sz);
+    if (out == NULL)
+        goto cleanup;
+    if (v2)
+        (void) snprintf(out,sz,"; %s=%s; %s*=%s",param,q,param,v2);
+    else
+        (void) snprintf(out,sz,"; %s=%s",param,q);
+
+cleanup:
+    if (v1) free(v1);
+    if (v2) free(v2);
+    if (q)  free(q);
+    return(out);
+}
+
+/*
 ** write MIME headers, encode attachment if needed
 ** and write to socket
 ** returns 0 on success -1 on failure
@@ -859,24 +911,30 @@ int send_attachment(Attachment *a, const char *boundary)
     (void) snprintf(buf, bufsz,"\r\n--%s\r\n",boundary);
     write_to_socket(buf);
 
-    if (a->charset && strncmp(a->charset,"none", 4) != 0)
+    /*
+    ** charset only makes sense for text types (was also written for PDFs,
+    ** images etc.); the name parameter is now written in both cases.
+    */
     {
-        (void) snprintf(buf, bufsz, "Content-Type: %s; charset=%s\r\n",
-                a->mime_type,
-                a->charset);
-    }
-    else
-    {
-        if (a->attachment_name)
+        char
+            *np = a->attachment_name ?
+                  name_param("name",a->attachment_name,0) : NULL;
+        if (a->charset && strncmp(a->charset,"none", 4) != 0 &&
+            a->mime_type && mutilsStrncasecmp(a->mime_type,"text/",5) == 0)
         {
-            (void) snprintf(buf, bufsz, "Content-Type: %s; name=\"%s\"\r\n",
+            (void) snprintf(buf, bufsz, "Content-Type: %s; charset=%s%s\r\n",
                     a->mime_type,
-                    a->attachment_name);
+                    a->charset,
+                    np ? np : "");
         }
         else
         {
-            (void) snprintf(buf, bufsz, "Content-Type: %s\r\n",a->mime_type);
+            (void) snprintf(buf, bufsz, "Content-Type: %s%s\r\n",
+                    a->mime_type,
+                    np ? np : "");
         }
+        if (np)
+            free(np);
     }
     write_to_socket(buf);
     
@@ -888,18 +946,17 @@ int send_attachment(Attachment *a, const char *boundary)
         }
         else
         {
-            if (a->attachment_name)
+            const char
+                *fname = a->attachment_name ? a->attachment_name : a->file_name;
+            if (fname)
             {
-                (void) snprintf(buf, bufsz, "Content-Disposition: %s; filename=\"%s\"\r\n",
+                char
+                    *fp = name_param("filename",fname,1);
+                (void) snprintf(buf, bufsz, "Content-Disposition: %s%s\r\n",
                     a->content_disposition,
-                    a->attachment_name);
-
-            }
-            else if (a->file_name)
-            {
-                (void) snprintf(buf, bufsz, "Content-Disposition: %s; filename=\"%s\"\r\n",
-                    a->content_disposition,
-                    a->file_name);
+                    fp ? fp : "");
+                if (fp)
+                    free(fp);
             }
             else
             {
@@ -1147,7 +1204,8 @@ static int smtpMail(int sfd,char *to,char *cc,char *bcc,char *from,char *rrr,cha
         boundary[17],
         related[17],
         alternative[17],
-        mbuf[1024];
+        mbuf[3200]; /* lines are read in chunks of <= 1021 bytes; room for
+                       UTF-8 conversion of console input (<= 3x) + CRLF */
 
     int
         newline_before;
@@ -1177,8 +1235,14 @@ static int smtpMail(int sfd,char *to,char *cc,char *bcc,char *from,char *rrr,cha
 
     if (subject)
     {
+        /* RFC 2047: umlauts etc. must be encoded in headers */
+        char
+            *enc_subject = rfc2047_encode(subject,1);
         memset(buf,0,sizeof(buf));
-        (void) snprintf(buf,sizeof(buf)-1,"Subject: %s\r\n",subject);
+        (void) snprintf(buf,sizeof(buf)-1,"Subject: %s\r\n",
+                        enc_subject ? enc_subject : subject);
+        if (enc_subject)
+            free(enc_subject);
 
         msock_puts(buf);
 
@@ -1193,9 +1257,13 @@ static int smtpMail(int sfd,char *to,char *cc,char *bcc,char *from,char *rrr,cha
         {
             /* Name in From: */
 
+            char
+                *enc_name = encode_display_name(g_from_name);
             memset(buf,0,sizeof(buf));
             (void) snprintf(buf,sizeof(buf)-1,"From: %s <%s>\r\n",
-                            g_from_name,from);
+                            enc_name ? enc_name : g_from_name,from);
+            if (enc_name)
+                free(enc_name);
         }
         else
         {
@@ -1280,10 +1348,32 @@ static int smtpMail(int sfd,char *to,char *cc,char *bcc,char *from,char *rrr,cha
             {
                 if (l->data)
                 {
-                    msock_puts((char *) l->data);
-                    msock_puts("\r\n");
-                    showVerbose("%s",(char *) l->data);
-                    showVerbose("\r\n");
+                    /* RFC 2047: encode the value if it has umlauts etc. */
+                    char
+                        *h = (char *) l->data,
+                        *colon = strchr(h,':'),
+                        *v,
+                        *enc = NULL;
+                    if (colon != NULL)
+                    {
+                        v = colon + 1;
+                        while (*v == ' ' || *v == '\t')
+                            v++;
+                        if (header_needs_encoding(v))
+                            enc = rfc2047_encode(v,1);
+                    }
+                    if (enc != NULL)
+                    {
+                        (void) snprintf(buf,sizeof(buf)-1,"%.*s: %s\r\n",
+                                        (int) (colon - h),h,enc);
+                        free(enc);
+                    }
+                    else
+                    {
+                        (void) snprintf(buf,sizeof(buf)-1,"%s\r\n",h);
+                    }
+                    msock_puts(buf);
+                    showVerbose("%s",buf);
                 }
             }
         }
@@ -1356,9 +1446,10 @@ static int smtpMail(int sfd,char *to,char *cc,char *bcc,char *from,char *rrr,cha
         msock_puts("\r\n"); /* RFC822 sec 3.1 */
         showVerbose("\r\n");
         /*
-        ** Read at most sizeof(mbuf)-3 chars per chunk, so that there is always
-        ** room for the appended "\r\n" and the terminating NUL (the old code
-        ** overflowed mbuf by one byte for lines of 1022 or more chars).
+        ** Read at most 1021 chars per chunk (as before), so that there is
+        ** always room for the UTF-8 conversion, the appended "\r\n" and the
+        ** terminating NUL (the old code overflowed mbuf by one byte for
+        ** lines >= 1022 chars).
         */
         while ((break_out == 0) && fgets(mbuf,1022,stdin))
         {
@@ -1380,6 +1471,10 @@ static int smtpMail(int sfd,char *to,char *cc,char *bcc,char *from,char *rrr,cha
             {
                 break;
             }
+#ifdef WINNT
+            /* typed at the console: console code page -> UTF-8 */
+            (void) console_input_to_utf8(mbuf,sizeof(mbuf) - 3);
+#endif /* WINNT */
 
             /* vinicio qmail fix: always terminate with CRLF */
             (void) strcat(mbuf,"\r\n");

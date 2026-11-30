@@ -16,6 +16,68 @@
 
 #include "mailsend.h"
 
+#ifdef WINNT
+#include <shellapi.h>
+
+/* NEW: convert a UTF-16 string to a malloc'ed UTF-8 string, NULL on error */
+static char *wide_to_utf8(const wchar_t *w)
+{
+    int
+        n;
+    char
+        *u;
+    if (w == NULL)
+        return(NULL);
+    n = WideCharToMultiByte(CP_UTF8,0,w,-1,NULL,0,NULL,NULL);
+    if (n <= 0)
+        return(NULL);
+    u = (char *) malloc((size_t) n);
+    if (u == NULL)
+        return(NULL);
+    (void) WideCharToMultiByte(CP_UTF8,0,w,-1,u,n,NULL,NULL);
+    return(u);
+}
+
+/*
+** Windows passes argv in the ANSI code page (e.g. CP1252), which makes
+** umlauts in subject, names and file names unusable for a mail that is
+** declared as UTF-8. Re-read the command line as UTF-16 and convert every
+** argument to UTF-8. On failure the original argv is kept.
+*/
+static void get_utf8_args(int *argc,char ***argv)
+{
+    wchar_t
+        **wargv;
+    char
+        **uargv;
+    int
+        wargc,
+        i;
+
+    wargv = CommandLineToArgvW(GetCommandLineW(),&wargc);
+    if (wargv == NULL)
+        return;
+    uargv = (char **) calloc((size_t) wargc + 1,sizeof(char *));
+    if (uargv == NULL)
+    {
+        LocalFree(wargv);
+        return;
+    }
+    for (i = 0; i < wargc; i++)
+    {
+        uargv[i] = wide_to_utf8(wargv[i]);
+        if (uargv[i] == NULL)
+        {
+            LocalFree(wargv);
+            return; /* keep the ANSI argv (small leak, we are starting up) */
+        }
+    }
+    LocalFree(wargv);
+    *argc = wargc;
+    *argv = uargv;
+}
+#endif /* WINNT */
+
 
 /* exits after writing the usage */
 static void usage(void)
@@ -362,6 +424,13 @@ int main(int argc,char **argv)
         *rt=NULL,
         *rrr=NULL,
         *return_path_addr=NULL;
+
+#ifdef WINNT
+    /* Windows: command line as UTF-8 */
+    get_utf8_args(&argc,&argv);
+    /* show UTF-8 text (verbose output, errors) correctly in the console */
+    (void) SetConsoleOutputCP(CP_UTF8);
+#endif /* WINNT */
 
     g_verbose=0;
     g_connect_timeout = DEFAULT_CONNECT_TIMEOUT; /* 5 secs */
@@ -1380,7 +1449,16 @@ int main(int argc,char **argv)
         }
     }
 
+#ifdef WINNT
+    /* read the password as UTF-16 too, so umlauts arrive as UTF-8 */
+    {
+        const wchar_t
+            *wx = _wgetenv(L"SMTP_USER_PASS");
+        x = wx ? wide_to_utf8(wx) : NULL;
+    }
+#else
     x=getenv("SMTP_USER_PASS");
+#endif /* WINNT */
     y=NULL;
     if (x && y)
     {

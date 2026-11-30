@@ -1953,14 +1953,12 @@ int mutils_binary_to_hex_buf(unsigned char *in,int in_len,char *out,int *out_len
 */
 int mutils_file_is_binary(const char *file)
 {
-    struct stat
-        sbuf;
-
     FILE
         *fp = NULL;
 
+    unsigned char
+        *s;
     char
-        *s,
         buf[513];
 
     size_t
@@ -1977,16 +1975,7 @@ int mutils_file_is_binary(const char *file)
         x;
 
     sz = sizeof(buf) - 1;
-    if (stat(file, &sbuf) != 0)
-    {
-        (void) fprintf(stderr,"Could not stat file %s\n",file);
-        return(-1);
-    }
-    len = sbuf.st_size;
-    if (len > 512)
-    {
-        len = 512;
-    }
+    /* no stat() here: it can not handle UTF-8 file names on Windows */
     fp = fopen(file, "rb");
     if (fp == NULL)
     {
@@ -1994,14 +1983,24 @@ int mutils_file_is_binary(const char *file)
         return(-1);
     }
     memset(buf, 0, sizeof(buf));
-    n = fread(buf, 1, len, fp);
-    if (n != len)
+    n = fread(buf, 1, 512, fp);
+    if (ferror(fp))
     {
         (void) fprintf(stderr,"read error\n");
+        (void) fclose(fp);
         return(-1);
     }
+    (void) fclose(fp);
+    fp = NULL;
+    len = (size_t) n;
+    if (len == 0)
+    {
+        /* empty file: treat as text */
+        return MUTILS_FALSE;
+    }
 
-    s = buf;
+    /* unsigned: with plain (signed) char the UTF-8 check never matched */
+    s = (unsigned char *) buf;
 
     if (len && len < sizeof(buf) && buf[len - 1] == 0x1a)
     {
@@ -2081,3 +2080,37 @@ int main (int argc,char **argv)
     return(0);
 }
 #endif /* TEST */
+
+
+#ifdef WINNT
+/* NEW: UTF-8 fopen for Windows, see mutils.h. (fopen) suppresses the function-like fopen macro */
+FILE *mutils_fopen_utf8(const char *path,const char *mode)
+{
+    wchar_t
+        *wpath = NULL,
+        wmode[16];
+    int
+        n;
+    FILE
+        *fp;
+
+    if (path == NULL || mode == NULL)
+        return(NULL);
+
+    n = MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,NULL,0);
+    if (n <= 0 ||
+        MultiByteToWideChar(CP_UTF8,0,mode,-1,wmode,
+                            (int) (sizeof(wmode)/sizeof(wmode[0]))) <= 0)
+    {
+        /* not UTF-8 (ANSI code page), use the normal fopen */
+        return((fopen)(path,mode));
+    }
+    wpath = (wchar_t *) malloc((size_t) n * sizeof(wchar_t));
+    if (wpath == NULL)
+        return(NULL);
+    (void) MultiByteToWideChar(CP_UTF8,0,path,-1,wpath,n);
+    fp = _wfopen(wpath,wmode);
+    free(wpath);
+    return(fp);
+}
+#endif /* WINNT */

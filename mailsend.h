@@ -338,8 +338,17 @@ int         initialize_openssl(char *cipher);
 /* ..new functions */
 int         tls_handshake(SOCKET sfd,const char *host);
 void        clear_server_caps(void);
+int         header_needs_encoding(const char *s);
+int         is_valid_utf8(const char *s);
+char        *rfc2047_encode(const char *in,int fold);
+char        *rfc2231_encode(const char *in);
+char        *quote_string(const char *in);
+char        *encode_display_name(const char *name);
 void        set_exit_code(int code);
 void        set_exit_code_reason(int code,const char *reason);
+#ifdef WINNT
+int         console_input_to_utf8(char *buf,size_t bufsize);
+#endif /* WINNT */
 char        *encode_cram_md5(char *challenge,char *user,char *pass);
 int         guess_file_type(char *path,unsigned int *flag);
 void        generate_encrypted_password(const char *plaintext);
