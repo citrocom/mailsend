@@ -314,10 +314,19 @@ int         send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
                      char *attach_file,char *txt_msg_file,char *the_msg,
                      int is_mime,char *rrr,char *rt,int add_dateh,char* return_path_addr);
 TheMail     *newTheMail(void);
-void        errorMsg(char *format,...);
-void        showVerbose(char *format,...);
-void        print_info(char *format,...);
-void        write_log(char *format,...);
+/*
+** let the compiler check the format strings (gcc/clang): user text
+** (subject, addresses, headers) must never be passed as the format
+*/
+#if defined(__GNUC__) || defined(__clang__)
+#define MS_PRINTF(f,a) __attribute__((format(printf,f,a)))
+#else
+#define MS_PRINTF(f,a)
+#endif
+void        errorMsg(char *format,...) MS_PRINTF(1,2);
+void        showVerbose(char *format,...) MS_PRINTF(1,2);
+void        print_info(char *format,...) MS_PRINTF(1,2);
+void        write_log(char *format,...) MS_PRINTF(1,2);
 void        open_log(const char *log_file);
 void        close_log(void);
 void        exit_ok(void);
@@ -369,7 +378,7 @@ char        *quote_string(const char *in);
 char        *encode_display_name(const char *name);
 void        set_exit_code(int code);
 void        set_exit_code_reason(int code,const char *reason);
-void        log_stderr(const char *format,...);
+void        log_stderr(const char *format,...) MS_PRINTF(1,2);
 void        log_finish(int code);
 void        mailsend_msock_msg(int level,const char *msg);
 int         make_message_id(char *buf,size_t bufsize,const char *from,
