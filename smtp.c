@@ -23,6 +23,7 @@ static char smtp_errbuf[BUFSIZ];
 static int  smtp_code;
 static int  smtp_sep;
 static int  s_esmtp=0;
+static char *s_helo_domain=NULL; /* for the Message-ID fallback */
 
 #ifdef WINNT
 static BOOL 
@@ -1291,6 +1292,32 @@ static int smtpMail(int sfd,char *to,char *cc,char *bcc,char *from,char *rrr,cha
         }
     }
     
+    /*
+    ** Message-ID: missing before, which many spam filters penalize.
+    ** Not added if the caller supplies one with -H.
+    */
+    {
+        Sll
+            *hl;
+        int
+            have_msgid = 0;
+        char
+            msgid[512];
+        for (hl = get_custom_header_list(); hl; hl = hl->next)
+        {
+            if (hl->data &&
+                mutilsStrncasecmp((char *) hl->data,"Message-ID:",11) == 0)
+                have_msgid = 1;
+        }
+        if (!have_msgid &&
+            make_message_id(msgid,sizeof(msgid),from,s_helo_domain) == 0)
+        {
+            (void) snprintf(buf,sizeof(buf)-1,"Message-ID: %s\r\n",msgid);
+            msock_puts(buf);
+            showVerbose("%s",buf);
+        }
+    }
+
     if (to)
     {
         memset(buf,0,sizeof(buf));
@@ -1638,6 +1665,7 @@ int send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
         errorMsg("No domain specified");
         return (-1);
     }
+    s_helo_domain = helo_domain; /* for the Message-ID */
 
     mail=newTheMail();
     if (mail == (TheMail *) NULL)

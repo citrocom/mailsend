@@ -349,6 +349,8 @@ void        set_exit_code_reason(int code,const char *reason);
 void        log_stderr(const char *format,...);
 void        log_finish(int code);
 void        mailsend_msock_msg(int level,const char *msg);
+int         make_message_id(char *buf,size_t bufsize,const char *from,
+                            const char *helo_domain);
 #ifdef WINNT
 int         console_input_to_utf8(char *buf,size_t bufsize);
 #endif /* WINNT */

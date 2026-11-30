@@ -1396,6 +1396,64 @@ char *encode_display_name(const char *name)
     return(strdup(name));
 }
 
+/*
+** Create a Message-ID (RFC 5322 3.6.4): <time.random@domain>
+** The domain is taken from the sender address (the HELO name is often
+** just "localhost"), the random part from the OpenSSL CSPRNG if available.
+** returns 0 on success, -1 on failure
+*/
+int make_message_id(char *buf,size_t bufsize,const char *from,
+                    const char *helo_domain)
+{
+    unsigned char
+        rnd[12];
+    char
+        hex[sizeof(rnd) * 2 + 1];
+    const char
+        *domain = NULL,
+        *at;
+    size_t
+        i,
+        dlen;
+    static const char
+        hexdigits[] = "0123456789abcdef";
+
+    if (buf == NULL || bufsize < 64)
+        return(-1);
+
+    if (from != NULL && (at = strrchr(from,'@')) != NULL && at[1] != '\0')
+        domain = at + 1;
+    else if (helo_domain != NULL && *helo_domain != '\0')
+        domain = helo_domain;
+    else
+        domain = "localhost";
+    /* only plain domain characters, stop at '>' or spaces etc. */
+    dlen = strspn(domain,"abcdefghijklmnopqrstuvwxyz"
+                         "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_[]:");
+    if (dlen == 0)
+    {
+        domain = "localhost";
+        dlen = strlen(domain);
+    }
+
+#ifdef HAVE_OPENSSL
+    if (RAND_bytes(rnd,(int) sizeof(rnd)) != 1)
+#endif /* HAVE_OPENSSL */
+    {
+        for (i = 0; i < sizeof(rnd); i++)
+            rnd[i] = (unsigned char) (rand() & 0xff);
+    }
+    for (i = 0; i < sizeof(rnd); i++)
+    {
+        hex[2 * i]     = hexdigits[rnd[i] >> 4];
+        hex[2 * i + 1] = hexdigits[rnd[i] & 0x0f];
+    }
+    hex[sizeof(hex) - 1] = '\0';
+
+    (void) snprintf(buf,bufsize,"<%lx.%s.mailsend@%.*s>",
+                    (unsigned long) time(NULL),hex,(int) dlen,domain);
+    return(0);
+}
 
 /* NEW: remember the exit code of the first error (see MS_EXIT_* in mailsend.h) */
 void set_exit_code(int code)
