@@ -79,14 +79,14 @@ void print_oneline_attachment_list(void)
     for (l=oneline_attachment_head; l; l=l->next)
     {
         a=(Attachment *) l->data;
-        (void) fprintf(stderr,"Message: %s\n",a->oneline_msg);
-        (void) fprintf(stderr,"Mime type: %s\n",a->mime_type);
-        (void) fprintf(stderr,"Disposition: %s\n",a->content_disposition);
+        log_stderr("Message: %s\n",a->oneline_msg);
+        log_stderr("Mime type: %s\n",a->mime_type);
+        log_stderr("Disposition: %s\n",a->content_disposition);
         if (a->content_transfer_encoding)
-            (void) fprintf(stderr,"Encoding type: %s\n",a->content_transfer_encoding);
+            log_stderr("Encoding type: %s\n",a->content_transfer_encoding);
         else
-            (void) fprintf(stderr,"Encoding type: none\n");
-        (void) fprintf(stderr,"\n");
+            log_stderr("Encoding type: none\n");
+        log_stderr("\n");
     }
 }
 
@@ -102,19 +102,19 @@ void print_attachment_list(void)
     for (l=attachment_head; l; l=l->next)
     {
         a=(Attachment *) l->data;
-        (void) fprintf(stderr,"File path: %s\n",a->file_path);
-        (void) fprintf(stderr,"File name: %s\n",a->file_name);
+        log_stderr("File path: %s\n",a->file_path);
+        log_stderr("File name: %s\n",a->file_name);
         if (a->attachment_name)
-            (void) fprintf(stderr,"Attachment name: %s\n",a->attachment_name);
-        (void) fprintf(stderr,"Mime type: %s\n",a->mime_type);
-        (void) fprintf(stderr,"Disposition: %s\n",a->content_disposition);
+            log_stderr("Attachment name: %s\n",a->attachment_name);
+        log_stderr("Mime type: %s\n",a->mime_type);
+        log_stderr("Disposition: %s\n",a->content_disposition);
         if (a->content_id)
-            (void) fprintf(stderr,"Content-ID: %s\n",a->content_id);
+            log_stderr("Content-ID: %s\n",a->content_id);
         if (a->content_transfer_encoding)
-            (void) fprintf(stderr,"Encoding type: %s\n",a->content_transfer_encoding);
+            log_stderr("Encoding type: %s\n",a->content_transfer_encoding);
         else
-            (void) fprintf(stderr,"Encoding type: none\n");
-        (void) fprintf(stderr,"\n");
+            log_stderr("Encoding type: none\n");
+        log_stderr("\n");
     }
 }
 

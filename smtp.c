@@ -475,7 +475,7 @@ static BOOL WINAPI CntrlHandler(DWORD CtrlEvent)
         case CTRL_C_EVENT:
         {
             break_out=1;
-            (void) fprintf(stderr,"\nNot sending mail. Exiting.......\n");
+            log_stderr("\nNot sending mail. Exiting.......\n");
             exit_error();
             break;
         }
@@ -1489,7 +1489,7 @@ static int smtpMail(int sfd,char *to,char *cc,char *bcc,char *from,char *rrr,cha
             newline_before=had_newline;
             if (break_out == 1)
             {
-                (void) fprintf(stderr," Breaking out\n");
+                log_stderr(" Breaking out\n");
                 return (0);
             }
         }
@@ -2007,31 +2007,12 @@ int send_the_mail(char *from,char *to,char *cc,char *bcc,char *sub,
     */
     if (!g_quiet)
     {
-        if (!g_auth_cram_md5)
-        {
-            if (check_server_cap("CRAM-MD5"))
-            {
-                (void) fprintf(stderr,
-" * Server supports AUTH CRAM-MD5.");
-            }
-        }
-        if (!g_auth_login)
-        {
-            if (check_server_cap("LOGIN"))
-            {
-                (void) fprintf(stderr,
-" * Server supports AUTH LOGIN.\n");
-            }
-        }
-
-        if (!g_auth_plain)
-        {
-            if (check_server_cap("PLAIN"))
-            {
-                (void) fprintf(stderr,
-" * Server supports AUTH PLAIN.\n");
-            }
-        }
+        if (!g_auth_cram_md5 && check_server_cap("CRAM-MD5"))
+            log_stderr(" * Server supports AUTH CRAM-MD5.\n");
+        if (!g_auth_login && check_server_cap("LOGIN"))
+            log_stderr(" * Server supports AUTH LOGIN.\n");
+        if (!g_auth_plain && check_server_cap("PLAIN"))
+            log_stderr(" * Server supports AUTH PLAIN.\n");
     }
     errorMsg("No usable authentication mechanism. Use -auth or specify "
              "a mechanism that the server supports");

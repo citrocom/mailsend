@@ -86,8 +86,8 @@ do \
 { \
     if (x == NULL) \
     { \
-        (void) fprintf(stderr,"%s (%d) - Memory allocation failed\n",CFL); \
-        exit(0); \
+        log_stderr("%s (%d) - Memory allocation failed\n",CFL); \
+        exit_error(); /* was exit(0) = success */ \
     }\
 }while(0)
 
@@ -96,8 +96,8 @@ do \
 { \
     if (*g_username == '\0') \
     { \
-        (void) fprintf(stderr,"\nError: No user name specified for 'AUTH %s'\n",mech); \
-        (void) fprintf(stderr,"       use the flag '-user username'\n\n");\
+        log_stderr("\nError: No user name specified for 'AUTH %s'\n",mech); \
+        log_stderr("       use the flag '-user username'\n\n"); \
         set_exit_code(MS_EXIT_AUTH);\
         rc=(-1);\
         goto cleanup; \
@@ -109,8 +109,8 @@ do \
 { \
     if (*g_userpass == '\0') \
     { \
-        (void) fprintf(stderr,"\nError: No password specified for user %s for 'AUTH %s'\n",g_username,mech); \
-        (void) fprintf(stderr,"       user '-pass password' or env var SMTP_USER_PASS\n\n");\
+        log_stderr("\nError: No password specified for user %s for 'AUTH %s'\n",g_username,mech); \
+        log_stderr("       user '-pass password' or env var SMTP_USER_PASS\n\n"); \
         set_exit_code(MS_EXIT_AUTH);\
         rc=(-1);\
         goto cleanup; \
@@ -346,6 +346,9 @@ char        *quote_string(const char *in);
 char        *encode_display_name(const char *name);
 void        set_exit_code(int code);
 void        set_exit_code_reason(int code,const char *reason);
+void        log_stderr(const char *format,...);
+void        log_finish(int code);
+void        mailsend_msock_msg(int level,const char *msg);
 #ifdef WINNT
 int         console_input_to_utf8(char *buf,size_t bufsize);
 #endif /* WINNT */

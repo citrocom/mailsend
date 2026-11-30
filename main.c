@@ -271,6 +271,143 @@ static void show_examplesX(void)
 #endif /* if 0 */
 
 /*
+** open the log file before all other options are parsed, so
+** that errors in options and everything else is logged. Before, -log was
+** only active from its position on the command line.
+** returns 0 on success (or no -log), -1 if the log file can not be opened
+*/
+static int open_log_early(int argc,char **argv)
+{
+    int
+        i;
+    for (i = 1; i < argc - 1; i++)
+    {
+        if (argv[i][0] == '-' && strncmp("log",argv[i] + 1,3) == 0)
+        {
+            g_log_fp = fopen(argv[i + 1],"a");
+            if (g_log_fp == NULL)
+            {
+                errorMsg("Could not open log file %s for writing (%s)",
+                         argv[i + 1],strerror(errno));
+                return(-1);
+            }
+            mutilsSafeStrcpy(g_log_file,argv[i + 1],sizeof(g_log_file)-1);
+            return(0);
+        }
+    }
+    return(0);
+}
+
+/*
+** write the command line to the log, the password masked
+*/
+static void log_command_line(int argc,char **argv)
+{
+    char
+        line[8192];
+    size_t
+        len;
+    int
+        i,
+        mask_next = 0;
+    const char
+        *a;
+
+    (void) snprintf(line,sizeof(line),"Command line:");
+    for (i = 0; i < argc; i++)
+    {
+        a = mask_next ? "*****" : argv[i];
+        /* -pass is also accepted as -pa... (see option parsing) */
+        mask_next = (argv[i][0] == '-' && strncmp("pa",argv[i] + 1,2) == 0);
+        len = strlen(line);
+        if (len + strlen(a) + 4 >= sizeof(line))
+            break;
+        if (*a == '\0' || strpbrk(a," \t") != NULL)
+            (void) snprintf(line + len,sizeof(line) - len," \"%s\"",a);
+        else
+            (void) snprintf(line + len,sizeof(line) - len," %s",a);
+    }
+    write_log("%s\n",line);
+}
+
+/*
+** crash and abort handlers. They write a last line to the log
+** file, so a crash can be told apart from a hanging or killed process
+** (in that case the "Finished" line is missing).
+*/
+#ifdef WINNT
+static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
+{
+    unsigned long
+        code = 0;
+    void
+        *addr = NULL;
+    if (ep != NULL && ep->ExceptionRecord != NULL)
+    {
+        code = (unsigned long) ep->ExceptionRecord->ExceptionCode;
+        addr = ep->ExceptionRecord->ExceptionAddress;
+    }
+    log_stderr("\nCRASH: unhandled exception 0x%08lX at address %p (%s)\n",
+               code,addr,MAILSEND_VERSION + 5);
+    write_log("Finished abnormally (crash)\n");
+    close_log();
+    return(EXCEPTION_EXECUTE_HANDLER); /* terminate, exit code = exception */
+}
+
+static BOOL WINAPI abort_handler(DWORD ev)
+{
+    const char
+        *what = "terminated";
+    switch (ev)
+    {
+        case CTRL_C_EVENT:        what = "Ctrl+C"; break;
+        case CTRL_BREAK_EVENT:    what = "Ctrl+Break"; break;
+        case CTRL_CLOSE_EVENT:    what = "console window closed"; break;
+        case CTRL_LOGOFF_EVENT:   what = "user logoff"; break;
+        case CTRL_SHUTDOWN_EVENT: what = "system shutdown"; break;
+    }
+    log_stderr("\nAborted (%s)\n",what);
+    write_log("Finished abnormally (aborted)\n");
+    close_log();
+    return(FALSE); /* continue with the default handler: terminate */
+}
+#else
+static void crash_signal(int sig)
+{
+    log_stderr("\nCRASH: signal %d (%s)\n",sig,MAILSEND_VERSION + 5);
+    write_log("Finished abnormally (crash)\n");
+    close_log();
+    signal(sig,SIG_DFL);
+    raise(sig);
+}
+
+static void abort_signal(int sig)
+{
+    log_stderr("\nAborted by signal %d\n",sig);
+    write_log("Finished abnormally (aborted)\n");
+    close_log();
+    signal(sig,SIG_DFL);
+    raise(sig);
+}
+#endif /* WINNT */
+
+static void install_crash_handlers(void)
+{
+#ifdef WINNT
+    (void) SetUnhandledExceptionFilter(crash_filter);
+    (void) SetConsoleCtrlHandler(abort_handler,TRUE);
+#else
+    signal(SIGSEGV,crash_signal);
+    signal(SIGBUS,crash_signal);
+    signal(SIGFPE,crash_signal);
+    signal(SIGILL,crash_signal);
+    signal(SIGABRT,crash_signal);
+    signal(SIGINT,abort_signal);
+    signal(SIGTERM,abort_signal);
+    signal(SIGHUP,abort_signal);
+#endif /* WINNT */
+}
+
 /*
 ** Copy a command line value into a fixed size buffer. Values that do not
 ** fit are an error (before they were truncated silently, which led to
@@ -476,6 +613,26 @@ int main(int argc,char **argv)
     (void) strcpy(g_mime_type,"text/plain");
     */
 
+
+    /*
+    ** log file first, then handlers, start line and command line
+    */
+    install_crash_handlers();
+    msock_set_msg_func(mailsend_msock_msg);
+    if (open_log_early(argc,argv) != 0)
+    {
+        rc = 1;
+        goto ExitProcessing;
+    }
+    if (g_log_fp != NULL)
+    {
+        write_log("----- %s started -----\n",
+                  strncmp(MAILSEND_VERSION,"@(#) ",5) == 0 ?
+                  MAILSEND_VERSION + 5 : MAILSEND_VERSION);
+        log_command_line(argc,argv);
+        /* connect diagnostics of libmsock into the log (console: -v only) */
+        msock_set_debug(1);
+    }
 
     for  (i=1; i < argc; i++)
     {
@@ -946,20 +1103,7 @@ int main(int argc,char **argv)
                             rc = 1;
                             goto ExitProcessing;
                         }
-                        g_log_fp = fopen(argv[i], "a");
-                        if (g_log_fp == NULL)
-                        {
-                            errorMsg("Could not open log file %s for writing (%s)",
-                                    argv[i],
-                                    strerror(errno));
-                            rc = 1;
-                            goto ExitProcessing;
-                        }
-                        /*
-                        ** tell msock lib to write error message to log file
-                        */
-                        msock_set_logfp(g_log_fp);
-                        mutilsSafeStrcpy(g_log_file,argv[i],sizeof(g_log_file)-1);
+                        /* the log file was already opened by open_log_early() */
                     }
                 }
                 break;
@@ -1179,7 +1323,7 @@ int main(int argc,char **argv)
 #ifdef HAVE_OPENSSL
                     g_do_ssl=1;
 #else
-                    (void) fprintf(stderr,"Error: '-ssl' not available, not compiled with OpenSSL\n");
+                    log_stderr("Error: '-ssl' not available, not compiled with OpenSSL\n");
                     rc = 1;
                     goto ExitProcessing;
 #endif /* HAVE_OPENSSL */
@@ -1190,7 +1334,7 @@ int main(int argc,char **argv)
 #ifdef HAVE_OPENSSL
                     g_do_starttls=1;
 #else
-                    (void) fprintf(stderr,"Error: '-starttls' not available, not compiled with OpenSSL\n");
+                    log_stderr("Error: '-starttls' not available, not compiled with OpenSSL\n");
                     rc = 1;
                     goto ExitProcessing;
                     
@@ -1298,12 +1442,12 @@ int main(int argc,char **argv)
 
             case 'V':
             {
-                (void) fprintf(stderr,"mailsend Version: %.1024s\n",MAILSEND_VERSION);
+                log_stderr("mailsend Version: %.1024s\n",MAILSEND_VERSION);
 #ifdef HAVE_OPENSSL
-                (void) fprintf(stderr,"Compiled with OpenSSL: %s\n",
+                log_stderr("Compiled with OpenSSL: %s\n",
                                SSLeay_version(SSLEAY_VERSION));
 #else
-                (void) fprintf(stderr,"Not Compiled OpenSSL, some auth methods will be unavailable\n");
+                log_stderr("Not Compiled OpenSSL, some auth methods will be unavailable\n");
 #endif /* ! HAVE_OPENSSL */
                 rc = 0;
                 goto ExitProcessing;
@@ -1319,7 +1463,7 @@ int main(int argc,char **argv)
                         i++;
                         if (i == argc)
                         {
-                            (void) fprintf(stderr,"Error: missing to addresses\n");
+                            log_stderr("Error: missing to addresses\n");
                             rc = 1;
                             goto ExitProcessing;
                         }
@@ -1353,7 +1497,7 @@ int main(int argc,char **argv)
                         i++;
                         if (i == argc)
                         {
-                            (void) fprintf(stderr,"Error: missing to addresses for -rrr\n");
+                            log_stderr("Error: missing to addresses for -rrr\n");
                             rc = 1;
                             goto ExitProcessing;
                         }
@@ -1373,7 +1517,7 @@ int main(int argc,char **argv)
                         i++;
                         if (i == argc)
                         {
-                            (void) fprintf(stderr,"Error: missing to addresses for -rt\n");
+                            log_stderr("Error: missing to addresses for -rt\n");
                             rc = 1;
                             goto ExitProcessing;
                         }
@@ -1393,7 +1537,7 @@ int main(int argc,char **argv)
                         i++;
                         if (i == argc)
                         {
-                            (void) fprintf(stderr,"Error: missing return-path address for -rp\n");
+                            log_stderr("Error: missing return-path address for -rp\n");
                             rc = 1;
                             goto ExitProcessing;
                         }
@@ -1407,7 +1551,7 @@ int main(int argc,char **argv)
                         i++;
                         if (i == argc)
                         {
-                            (void) fprintf(stderr,"Error: missing to addresses for -read_timeout\n");
+                            log_stderr("Error: missing to addresses for -read_timeout\n");
                             rc = 1;
                             goto ExitProcessing;
                         }
@@ -1439,7 +1583,7 @@ int main(int argc,char **argv)
 
             default:
             {
-                (void) fprintf(stderr,"Error: Unrecognized option: %s\n",
+                log_stderr("Error: Unrecognized option: %s\n",
                                option);
                 rc = 1;
                 goto ExitProcessing;
@@ -1462,7 +1606,7 @@ int main(int argc,char **argv)
     y=NULL;
     if (x && y)
     {
-        (void) fprintf(stderr,"SMTP_USER_PASS and SMTP_USER_PASS_ENC can not be set. Exiting..\n");
+        log_stderr("SMTP_USER_PASS and SMTP_USER_PASS_ENC can not be set. Exiting..\n");
         rc = 1;
         goto ExitProcessing;
     }
@@ -1482,7 +1626,7 @@ int main(int argc,char **argv)
 #ifdef HAVE_OPENSSL
     if (g_do_ssl && g_do_starttls)
     {
-        (void) fprintf(stderr,"Options -ssl and -starttls are mutually exclusive\n");
+        log_stderr("Options -ssl and -starttls are mutually exclusive\n");
         rc = 1;
         goto ExitProcessing;
     }
@@ -1655,8 +1799,8 @@ int main(int argc,char **argv)
 
             if (*g_userpass == '\0')
             {
-                (void) fprintf(stderr,"\nPlease specify auth password with -pass\n");
-                (void) fprintf(stderr,"Or by environment variable SMTP_USER_PASS\n");
+                log_stderr("\nPlease specify auth password with -pass\n");
+                log_stderr("Or by environment variable SMTP_USER_PASS\n");
                 rc = 1;
                 goto ExitProcessing;
             }
@@ -1690,12 +1834,12 @@ int main(int argc,char **argv)
             timebuf[64];
         mutils_time_now(&mt);
         mutils_time_fmt(&mt, timebuf, sizeof(timebuf));
-        (void) fprintf(stderr,"timebuf: %s\n",timebuf);
+        log_stderr("timebuf: %s\n",timebuf);
         return 1;
     }
 #endif /* 0 */
 
-    write_log("mailsend v%s\n",MAILSEND_VERSION);
+    /* version is logged at the start (open_log_early) */
     rc=send_the_mail(from,save_to,save_cc,save_bcc,sub,smtp_server,port,
                 helo_domain,attach_file,msg_body_file,the_msg,is_mime,rrr,rt,add_dateh,return_path_addr);
 
@@ -1739,6 +1883,7 @@ int main(int argc,char **argv)
     }
 
 ExitProcessing:
+    log_finish(rc); /* last line: "Finished, exit code N" */
     close_log();
     return (rc);
 }

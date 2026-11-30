@@ -110,7 +110,7 @@ char *xStrdup (const char *string)
 
     if (tmp == (char *) NULL)
     {
-        (void) fprintf(stderr,"Error: mystrdup(): memory allocation problem\n");
+        log_stderr("Error: mystrdup(): memory allocation problem\n");
         exit_error();
     }
     /* it's safe to copy this way */
@@ -139,6 +139,55 @@ void log_fatal(const char *fmt, ...)
 {
 }
 
+/*
+** log core. Writes text to the log file (-log): a time stamp at
+** the beginning of every line, CR and empty lines removed, fflush() after
+** every call, so the log is complete up to the moment of a crash.
+*/
+static int s_log_line_start = 1;
+
+static void log_vwrite(const char *format,va_list args)
+{
+    char
+        text[16384],
+        timebuf[64];
+    const char
+        *p;
+    MutilsTime
+        mt;
+
+    if (g_log_fp == NULL)
+        return;
+    (void) vsnprintf(text,sizeof(text),format,args);
+    for (p = text; *p; p++)
+    {
+        if (*p == '\r')
+            continue;
+        if (s_log_line_start)
+        {
+            if (*p == '\n')
+                continue;               /* no empty lines */
+            mutils_time_now(&mt);
+            mutils_time_fmt(&mt,timebuf,sizeof(timebuf));
+            (void) fprintf(g_log_fp,"%s: ",timebuf);
+            s_log_line_start = 0;
+        }
+        (void) fputc(*p,g_log_fp);
+        if (*p == '\n')
+            s_log_line_start = 1;
+    }
+    (void) fflush(g_log_fp);
+}
+
+static void log_write(const char *format,...)
+{
+    va_list
+        args;
+    va_start(args,format);
+    log_vwrite(format,args);
+    va_end(args);
+}
+
 void errorMsg(char *format,...)
 {
     va_list
@@ -147,23 +196,19 @@ void errorMsg(char *format,...)
     va_start(args,format);
     (void) fprintf (stderr,"Error: ");
     vfprintf(stderr,format,args);
-    (void) fprintf(stderr,"\n");
+    log_stderr("\n");
     (void) fflush(stderr);
+    va_end(args);
 
     if (g_log_fp != NULL)
     {
-        MutilsTime
-            mt;
-        char
-            timebuf[64];
-        mutils_time_now(&mt);
-        mutils_time_fmt(&mt,timebuf,sizeof(timebuf));
-        (void) fprintf (g_log_fp,"%s: Error: ",timebuf);
-        vfprintf(g_log_fp,format,args);
-        (void) fprintf(g_log_fp,"\n");
-        (void) fflush(g_log_fp);
+        /* args was consumed by the first vfprintf(), use a fresh copy */
+        log_write("Error: ");
+        va_start(args,format);
+        log_vwrite(format,args);
+        va_end(args);
+        log_write("\n");
     }
-    va_end(args);
 }
 
 void showVerbose(char *format,...)
@@ -171,49 +216,73 @@ void showVerbose(char *format,...)
     va_list
         args;
 
-    if (g_quiet) 
-        return;
-
-    if (g_verbose == 1)
+    if (g_verbose == 1 && !g_quiet && isInConsole(_fileno(stdout)))
     {
-        if (isInConsole(_fileno(stdout)))
-        {
-            va_start(args,format);
-            vfprintf(stdout,format,args);
-            (void) fflush(stdout);
-            va_end(args);
-        }
-
-        if (g_log_fp != NULL)
-        {
-            MutilsTime
-                mt;
-            char
-                timebuf[64];
-            mutils_time_now(&mt);
-            mutils_time_fmt(&mt,timebuf,sizeof(timebuf));
-            (void) fprintf(g_log_fp,"%s: " ,timebuf);
-            va_start(args,format);
-            vfprintf(g_log_fp,format,args);
-            (void) fflush(g_log_fp);
-            va_end(args);
-        }
-
+        va_start(args,format);
+        vfprintf(stdout,format,args);
+        (void) fflush(stdout);
+        va_end(args);
     }
 
+    if (g_log_fp != NULL)
+    {
+        va_start(args,format);
+        log_vwrite(format,args);
+        va_end(args);
+    }
 }
 
 void print_info(char *format,...)
 {
     va_list
         args;
-    if (g_quiet) 
-        return;
+
+    if (!g_quiet)
+    {
+        va_start(args,format);
+        vfprintf(stdout,format,args);
+        (void) fflush(stdout);
+        va_end(args);
+    }
+    if (g_log_fp != NULL)
+    {
+        va_start(args,format);
+        log_vwrite(format,args);
+        va_end(args);
+    }
+}
+
+/*
+** messages that were written to stderr only (fprintf(stderr,..))
+** now go to stderr AND to the log file
+*/
+void log_stderr(const char *format,...)
+{
+    va_list
+        args;
 
     va_start(args,format);
-    vfprintf(stdout,format,args);
-    (void) fflush(stdout);
+    vfprintf(stderr,format,args);
+    (void) fflush(stderr);
     va_end(args);
+    if (g_log_fp != NULL)
+    {
+        va_start(args,format);
+        log_vwrite(format,args);
+        va_end(args);
+    }
+}
+
+/*
+** hook for the messages of libmsock (connect, socket errors,
+** timeouts): errors to stderr + log, diagnostics like verbose output
+*/
+void mailsend_msock_msg(int level,const char *msg)
+{
+    if (level == MSOCK_MSG_ERROR)
+        log_stderr("%s",msg);
+    else
+        showVerbose("%s",msg);
 }
 
 void write_log(char *format,...)
@@ -221,22 +290,30 @@ void write_log(char *format,...)
     va_list
         args;
 
-    MutilsTime
-        mt;
-    char
-        timebuf[64];
-
     if (g_log_fp == NULL)
         return;
 
-    mutils_time_now(&mt);
-    mutils_time_fmt(&mt,timebuf,sizeof(timebuf));
-
     va_start(args,format);
-    (void) fprintf(g_log_fp,"%s: " ,timebuf);
-    vfprintf(g_log_fp,format,args);
-    (void) fflush(g_log_fp);
+    log_vwrite(format,args);
     va_end(args);
+}
+
+/*
+** last line of a run. If it is missing in the log, mailsend
+** crashed or was killed.
+** with the reason of the exit code if one is known (exit code 2)
+*/
+void log_finish(int code)
+{
+    if (g_log_fp == NULL)
+        return;
+    if (!s_log_line_start)
+        log_write("\n");
+    /* with the reason, e.g. why exit code 2 */
+    if (code != 0 && code == g_exit_code && g_exit_reason[0] != '\0')
+        log_write("Finished, exit code %d (%s)\n",code,g_exit_reason);
+    else
+        log_write("Finished, exit code %d\n",code);
 }
 
 void close_log(void)
@@ -250,6 +327,7 @@ void close_log(void)
 
 void exit_ok(void)
 {
+    log_finish(0);
     close_log();
     exit(0);
 }
@@ -258,6 +336,7 @@ void exit_error(void)
 {
     int
         code = g_exit_code ? g_exit_code : MS_EXIT_USAGE;
+    log_finish(code);
     close_log();
     exit(code);
 }
@@ -275,7 +354,7 @@ TheMail *newTheMail(void)
     the_mail=(TheMail *) malloc(sizeof(TheMail));
     if (the_mail == (TheMail *) NULL)
     {
-        (void) fprintf(stderr,"initTheMail(): malloc failed\n");
+        log_stderr("initTheMail(): malloc failed\n");
         return ((TheMail *) NULL);
     }
     memset(the_mail,0,sizeof(TheMail));
@@ -291,7 +370,7 @@ Address *newAddress(void)
     a=(Address *) malloc(sizeof(Address));
     if (a == (Address *) NULL)
     {
-        (void) fprintf(stderr," newAddress() malloc failed\n");
+        log_stderr(" newAddress() malloc failed\n");
         return((Address *) NULL);
     }
     memset(a,0,sizeof(Address));
@@ -725,7 +804,7 @@ int rfc822_date(time_t when,char *datebuf,int bufsiz)
 
     if (bufsiz < 64)
     {
-        (void) fprintf(stderr,"buffer size of date must be > 31, it is %d\n",bufsiz);
+        log_stderr("buffer size of date must be > 31, it is %d\n",bufsiz);
         return(-1);
     }
 
@@ -757,7 +836,7 @@ int rfc822_date(time_t when,char *datebuf,int bufsiz)
     (void) strftime(ts1,sizeof(ts1)-1,"%a, %d %b %Y %H:%M:%S ",lt);
     if (gmtoff < -DAY_MIN || gmtoff > DAY_MIN)
     {
-        (void) fprintf(stderr,"UTC time offset %d is larger than one day",gmtoff);
+        log_stderr("UTC time offset %d is larger than one day",gmtoff);
         return(-1);
     }
 
@@ -977,11 +1056,12 @@ void print_cert_info(SSL *ssl)
     char
         buf[BUFSIZ];
 
-    if (!g_verbose)
+    /* also logged without -v (showVerbose writes the log file) */
+    if (!g_verbose && g_log_fp == NULL)
         return;
 
-    print_info("Cipher: %s\n",SSL_get_cipher(ssl));
-    (void) fprintf(stdout,"Certificate information:\n");
+    showVerbose("Cipher: %s\n",SSL_get_cipher(ssl));
+    showVerbose("Certificate information:\n");
     cert=SSL_get_peer_certificate(ssl);
     if (cert == NULL)
     {
@@ -995,7 +1075,7 @@ void print_cert_info(SSL *ssl)
         errorMsg("Could not get subject name in certificate\n");
     }
     X509_NAME_oneline(sub,buf,sizeof(buf)-1);
-    (void) fprintf(stdout,"Subject: %s\n",buf);
+    showVerbose("Subject: %s\n",buf);
 
     issuer=X509_get_issuer_name(cert);
     if (issuer == NULL)
@@ -1003,8 +1083,7 @@ void print_cert_info(SSL *ssl)
         errorMsg("Could not get issuer name in certificate\n");
     }
     X509_NAME_oneline(issuer,buf,sizeof(buf)-1);
-    (void) fprintf(stdout,"Issuer: %s\n",buf);
-    (void) fflush(stdout);
+    showVerbose("Issuer: %s\n",buf);
 }
 
 /*
