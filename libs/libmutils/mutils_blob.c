@@ -269,7 +269,7 @@ void mutils_msb_order_short(char *p,const size_t length)
 **  length  - number of bytes to read from blob
 **  data    - returns
 **
-**  returns > 0 on sucess, -1 on failure
+**  returns > 0 on success, -1 on failure
 */  
 int mutils_read_blob(MutilsBlob *blob,const size_t length,void *data)
 {

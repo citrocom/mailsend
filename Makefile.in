@@ -67,10 +67,12 @@ $(PROGNAME) : mlibs $(OBJS)
 
 install: installdirs install-bin install-man
 
-install-bin: $(BINDIR) $(PROGNAME)
+# depend on installdirs, "make -j install" failed sometimes because the
+# directories did not exist yet (from the fork trofi/mailsend)
+install-bin: installdirs $(PROGNAME)
 	$(INSTALL_PROGRAM) $(PROGNAME) $(BINDIR)/$(PROGNAME)
 
-install-man:
+install-man: installdirs
 	$(INSTALL_DATA) $(MANPAGE) $(MAN1DIR)
 
 installdirs:

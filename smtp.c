@@ -627,7 +627,7 @@ int process_oneline_messages(const char *boundary)
         
         if (strncmp(a->content_transfer_encoding,"base64",6) == 0)
         {
-            /* encode the mssage to base 64 and write to socket */
+            /* encode the message to base 64 and write to socket */
             encode2base64andwrite2socket(a->oneline_msg);
         }
         else

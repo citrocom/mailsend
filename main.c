@@ -117,7 +117,7 @@ static void usage(void)
 "  -aname name           - name of the attachment. Default is filename",
 "  -content-id id        - content-id in the attachment",
 "  -mime-type type       - MIME type",
-"  -dispostion val       - \"attachment\" or \"inline\". Default is \"attachment\"",
+"  -disposition val      - \"attachment\" or \"inline\". Default is \"attachment\"",
 "  -attach file,mime_type,[i/a] (i=inline,a=attachment)",
 "                        - attach this file as attachment or inline",
 "  -show-attach          - show attachment in verbose mode, default is no",
@@ -157,7 +157,7 @@ static void usage(void)
     (void) printf(" Copyright: %.1024s\n\n",NO_SPAM_STATEMENT);
 #ifdef HAVE_OPENSSL
     (void) fprintf(stdout," (Compiled with OpenSSL version: %s)\n",
-                   SSLeay_version(SSLEAY_VERSION));
+                   MS_OPENSSL_VERSION_TEXT);
 #else
     (void) fprintf(stdout," (Not compiled with OpenSSL)\n");
 #endif /* HAVE_OPENSSL */
@@ -604,9 +604,9 @@ int main(int argc,char **argv)
     /* (void) strcpy(g_content_transfer_encoding,"base64"); */ /* no default */
     (void) strcpy(g_content_disposition,"attachment");
     (void) strcpy(g_attach_sep,",");
-    (void) strcpy(g_charset,DEFAULT_CHARSET);
+    (void) strcpy(g_charset,MS_DEFAULT_CHARSET);
     /*
-        No default for mime_type, we will detect from file extensinon
+        No default for mime_type, we will detect from file extension
         if no mime type is specified with -mime-type
     */
     /*
@@ -866,7 +866,7 @@ int main(int argc,char **argv)
                         i++;
                         if (i == argc)
                         {
-                            errorMsg("Missing content-dispostion value");
+                            errorMsg("Missing content-disposition value");
                             rc = 1;
                             goto ExitProcessing;
                         }
@@ -950,7 +950,7 @@ int main(int argc,char **argv)
                         i++;
                         if (i == argc)
                         {
-                            errorMsg("Missing content dispostion value");
+                            errorMsg("Missing content disposition value");
                             rc = 1;
                             goto ExitProcessing;
                         }
@@ -1011,7 +1011,7 @@ int main(int argc,char **argv)
                         i++;
                         if (i == argc)
                         {
-                            errorMsg("Missing image for -embded-image");
+                            errorMsg("Missing image for -embed-image");
                             rc = 1;
                             goto ExitProcessing;
                         }
@@ -1445,9 +1445,9 @@ int main(int argc,char **argv)
                 log_stderr("mailsend Version: %.1024s\n",MAILSEND_VERSION);
 #ifdef HAVE_OPENSSL
                 log_stderr("Compiled with OpenSSL: %s\n",
-                               SSLeay_version(SSLEAY_VERSION));
+                               MS_OPENSSL_VERSION_TEXT);
 #else
-                log_stderr("Not Compiled OpenSSL, some auth methods will be unavailable\n");
+                log_stderr("Not compiled with OpenSSL, some auth methods will be unavailable\n");
 #endif /* ! HAVE_OPENSSL */
                 rc = 0;
                 goto ExitProcessing;
@@ -1482,7 +1482,7 @@ int main(int argc,char **argv)
 
                         /* add addresses to a singly linked list */
                         addAddressToList(to,"To");
-                        /* Note: to is modifed now! */
+                        /* Note: to is modified now! */
                     }
                 }
                 break;

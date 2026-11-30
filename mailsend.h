@@ -149,7 +149,20 @@ do \
 #define ENCODE_QUOTED_PRINTABLE 0x04
 #define ENCODE_NONE             0x05
 
-#define DEFAULT_CHARSET "utf-8"
+/* renamed from DEFAULT_CHARSET: windows.h (wingdi.h) defines
+   DEFAULT_CHARSET as 1, depending on the include order g_charset could have
+   been set from the integer 1 (idea from the fork llcepick/mailsend) */
+#define MS_DEFAULT_CHARSET "utf-8"
+
+/* OpenSSL_version() instead of SSLeay_version(), deprecated since
+   OpenSSL 1.1.0 (idea from the fork cotequeiroz/mailsend) */
+#ifdef HAVE_OPENSSL
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+#define MS_OPENSSL_VERSION_TEXT SSLeay_version(SSLEAY_VERSION)
+#else
+#define MS_OPENSSL_VERSION_TEXT OpenSSL_version(OPENSSL_VERSION)
+#endif
+#endif /* HAVE_OPENSSL */
 
 EXTERN int  g_verbose;
 EXTERN int  g_connect_timeout;
@@ -303,7 +316,7 @@ void        log_info(const char *fmt, ...);
 void        log_debug(const char *fmt, ...);
 void        log_error(const char *fmt, ...);
 void        log_fatal(const char *fmt, ...);
-int         addAddressesFromFileToList(char *adress_list_file);
+int         addAddressesFromFileToList(char *address_list_file);
 int         validateMusts(char *from,char *to,char *smtp_server,
                           char *helo_domain);
 char        *askFor(char *buf,int buflen,char *label,int loop);
